@@ -31,8 +31,6 @@ In brief, the two components act almost additively. The curvature penalty helps 
 | :--- | :--- |
 | `R/een_core.R` | Estimators, solvers and tuning shared by all analyses |
 | `R/een_simulation.R` | Simulation study (writes `simulation_results/`, `checkpoints/` in the working directory) |
-| `R/verify_checkpoints.R` | Re-runs sampled replications and checks they reproduce the stored results |
-| `R/rename_checkpoints.R` | Utility to rename checkpoints after edits that do not touch `een_core.R` (dry run by default) |
 | `R/parse_simulation_log.py` | Parses the final simulation log into tidy CSV tables |
 | `R/make_simulation_figures.R`, `R/make_tables.py` | Figures and LaTeX table bodies from the stored outputs |
 | `R/prepare_data.R`, `R/get_rawdata.sh` | Builds the real data sets from their R packages (or the CRAN GitHub mirror) |

@@ -1,21 +1,25 @@
-# Enhanced Elastic Net (EEN) for High-Dimensional Regression
+# Adaptive Weights and Curvature Penalties in a Structured Elastic Net
 
 [![R version](https://img.shields.io/badge/R-%3E%3D%204.0-blue)](https://www.r-project.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Code and outputs for:
 
-> **"An Enhanced Elastic Net for High-Dimensional Regression with Structured Coefficient Patterns"**
+> **"When Do Adaptive Weights and a Curvature Penalty Help? A Factorial Evaluation of a Structured Elastic Net for Ordered Predictors"**
 > E. N. N. Nortey & E. Somua-Wiafe
-> Journal of Statistical Planning & Inference (Submitted)
+> Submitted to *Communications in Statistics - Simulation and Computation*
 
 ## Overview
 
-EEN-D2 minimises
+EEN-D2 (EEN for enhanced elastic net) minimises
 
-(1/2n)‖y − Xβ‖² + λ₁ Σⱼ wⱼ|βⱼ| + (λ₂/2) βᵀD₂ᵀD₂β,
+$$
+\frac{1}{2n}\|y - X\beta\|^2
++ \lambda_1 \sum_{j} w_j |\beta_j|
++ \frac{\lambda_2}{2}\beta^T D_2^T D_2\beta,
+$$
 
-with adaptive weights wⱼ from a ridge pilot tuned by leave-one-out CV and D₂ the second-difference operator. It is fitted by coordinate descent that keeps the off-diagonal penalty terms and stops on a KKT certificate.
+with adaptive weights $w_j$ from a ridge pilot tuned by leave-one-out CV and $D_2$ the second-difference operator. It is fitted by coordinate descent that keeps the off-diagonal penalty terms and stops only when the Karush-Kuhn-Tucker (KKT) optimality conditions hold to a set tolerance.
 
 The study evaluates the two ingredients as a 2×2 factorial (adaptive vs uniform weights × second- vs first-difference penalty: EEN-D2, EEN-D1, EN-D2, Smooth-LASSO) against the adaptive LASSO, LASSO, elastic net, fused LASSO, sparse fused LASSO and trend filtering. It has three parts:
 
@@ -23,7 +27,7 @@ The study evaluates the two ingredients as a 2×2 factorial (adaptive vs uniform
 2. **Real data**: seven responses from five public NIR and functional data sets (corn, Tecator ×3, gasoline, biscuit dough, Canadian weather), using nested repeated cross-validation.
 3. **Semi-synthetic check**: the real corn spectra with a known two-band coefficient profile.
 
-In brief, the two components act almost additively. The curvature penalty helps on smooth profiles; the adaptive weights help only when the true support is small. On real spectra EEN-D2 is competitive but shows no demonstrable predictive advantage, because those designs are close to low rank.
+In brief, the two components act almost additively. The curvature penalty helps on smooth profiles; the adaptive weights help only when the true support is small. On real spectra, EEN-D2 is competitive but shows no demonstrable predictive advantage because those designs are close to low rank.
 
 ## Repository structure
 
@@ -38,10 +42,9 @@ In brief, the two components act almost additively. The curvature penalty helps 
 | `R/summarise_empirical.R`, `R/make_empirical_figures.R`, `R/design_collinearity.R` | Real-data summaries, tests, figures, effective-dimension table |
 | `R/een_semisynthetic.R`, `R/summarise_semisynthetic.R` | Semi-synthetic study |
 | `R/validate_solvers.R`, `R/validate_solvers_cvxpy.py` | Checks of the solvers against CVXPY |
-| `R/source_core.R` | Loads `een_core.R` without requiring `genlasso` (used by the real-data scripts) |
+| `R/source_core.R` | Loads `een_core.R` without requiring `genlasso` |
 | `simulation_log.txt` | Console log of the final simulation run (code version `218255-94308a`) |
 | `outputs/` | All tables, figures, per-split and per-replication results reported in the paper |
-| `legacy/` | First-version scripts (September 2026); superseded, see `legacy/README.md` |
 
 ## Requirements
 
@@ -54,22 +57,21 @@ Run everything from inside `R/`.
 ```bash
 cd R
 
-# Simulation (long: about one day on 15 cores; resumable from checkpoints/)
+# Simulation (resumable from checkpoints/)
 Rscript een_simulation.R
-Rscript verify_checkpoints.R 6          # checks stored rows against fresh reruns
 
 # Simulation tables and figures from the run's log
 python3 parse_simulation_log.py ../simulation_log.txt ../outputs/simulation_tables
 Rscript make_simulation_figures.R
 
-# Real data (about 4 h on 2 cores; rerun run_queues.sh after any interruption)
+# Real data (rerun run_queues.sh after any interruption)
 Rscript prepare_data.R ../rawdata ../data
 Rscript validate_solvers.R && python3 validate_solvers_cvxpy.py ../outputs/solver_validation
 ./run_queues.sh                          # wait until both queues finish
 Rscript summarise_empirical.R && Rscript make_empirical_figures.R
 Rscript design_collinearity.R
 
-# Semi-synthetic study (about 3 h on one core)
+# Semi-synthetic study
 Rscript een_semisynthetic.R narrow wide && Rscript summarise_semisynthetic.R
 
 python3 make_tables.py                   # LaTeX table bodies in ../outputs/tables
@@ -78,21 +80,21 @@ python3 make_tables.py                   # LaTeX table bodies in ../outputs/tabl
 ## Notes on exact reproduction
 
 - Simulation replication r uses seed 2026 + r; the folds are drawn after the data, so each replication is deterministic and independent of parallel scheduling.
-- `code_version()` hashes `een_core.R` and the driver. Checkpoint file names include a hash of the configuration, so editing either file starts a fresh run.
+- `code_version()` hashes `een_core.R` and the driver. Checkpoint file names include a hash of the configuration, so editing either file starts a fresh run. Both files are kept byte-identical to those that produced `simulation_log.txt`.
 - The real-data runs use seed 20261207 plus a per-data-set offset; 700-channel spectra are thinned to every second channel.
 - `glmnet` defaults change between versions; the real-data scripts set the path-termination rules explicitly (`fdev = 0`, `devmax = 1`).
 
 ## Data
 
-All data sets are public and distributed with R packages: corn (`pcv`; originally Cargill, via Eigenvector Research), Tecator (`caret`), gasoline (`pls`), biscuit dough (`ppls`), NIRsoil (`prospectr`), Canadian weather (`fda`). They are not redistributed here.
+All data sets are public and distributed with R packages: corn (`pcv`; originally Cargill, via Eigenvector Research), Tecator (`caret`), gasoline (`pls`), biscuit dough (`ppls`), Canadian weather (`fda`). The data are not redistributed here.
 
 ## Citation
 
 ```bibtex
-@article{nortey2026een,
-  title   = {An Enhanced Elastic Net for High-Dimensional Regression with Structured Coefficient Patterns},
+@article{nortey2026structured,
+  title   = {When Do Adaptive Weights and a Curvature Penalty Help? {A} Factorial Evaluation of a Structured Elastic Net for Ordered Predictors},
   author  = {Nortey, E. N. N. and Somua-Wiafe, E.},
-  journal = {Journal of Statistical Planning \& Inference},
+  journal = {Communications in Statistics -- Simulation and Computation},
   year    = {2026},
   note    = {Submitted}
 }
@@ -106,3 +108,4 @@ MIT. See [`LICENSE`](LICENSE).
 
 E. N. N. Nortey, ennnortey@ug.edu.gh;
 E. Somua-Wiafe, esomua-wiafe@ug.edu.gh
+

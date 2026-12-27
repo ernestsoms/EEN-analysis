@@ -1,0 +1,1894 @@
+> # een_simulation.R - simulation study for EEN-D2 and its ablations.
+> # Five scenarios x ten methods. Requires een_core.R.
+> #
+> # Sensitivity: bump width only, sigma_bump in {2, 3, 5}, 500 reps each.
+> # Gated by RUN_SENS. Noise sensitivity is deferred to the follow-up paper.
+> 
+> suppressPackageStartupMessages({
++   library(ggplot2)
++   library(dplyr)
++   library(parallel)
++ })
+> source("een_core.R")
+> 
+> ACTIVE_TOL      <- 0.05
+> DETECT_TOL      <- 1e-4
+> SIM_L2_GRID     <- c(0, 10^seq(-4, 3, length.out = 10))
+> SEED_OFFSET     <- 2026
+> 
+> SCENARIOS <- c("smooth_two_bump", "smooth_linear_tent", "piecewise_constant",
++                "sparse_nonsmooth", "mixed")
+> 
+> # --- coefficient generators --------------------------------------------------
+> beta_smooth_two_bump <- function(idx, p, sigma_bump, margin, jitter, bump_gap) {
++   separation <- 5 * (sigma_bump / 1.05) + bump_gap
++   pad        <- ceiling(separation / 2 + 3 * sigma_bump)
++   block_mid  <- p / 2 + runif(1, -jitter, jitter)
++   block_mid  <- pmax(margin + pad, pmin(p - margin - pad, block_mid))
++   centres <- floor(block_mid + c(-1, 1) * separation / 2) + 0.5
++   amps    <- c(+1, -1) * runif(2, 2.0, 3.0)
++   beta    <- rep(0, p)
++   for (k in 1:2)
++     beta <- beta + amps[k] * exp(-0.5 * ((idx - centres[k]) / sigma_bump)^2)
++   beta
++ }
+> 
+> beta_piecewise_constant <- function(idx, p, margin, jitter) {
++   beta   <- rep(0, p)
++   widths <- c(8L, 12L, 6L)
++   gaps   <- c(15L, 20L)
++   total  <- sum(widths) + sum(gaps)
++   start  <- floor(p / 2 - total / 2 + runif(1, -jitter, jitter))
++   start  <- max(margin + 1, min(p - margin - total, start))
++   amps   <- sample(c(-2.5, -1.5, 1.5, 2.5), 3)
++   cur    <- start
++   for (k in 1:3) {
++     a <- cur + 1; b <- cur + widths[k]
++     if (a >= 1 && b <= p) beta[a:b] <- amps[k]
++     cur <- b + gaps[k]
++   }
++   beta
++ }
+> 
+> beta_sparse_nonsmooth <- function(idx, p, margin, jitter) {
++   beta <- rep(0, p)
++   positions <- sample((margin + 1):(p - margin), 10)
++   beta[positions] <- sample(c(-1, 1), 10, replace = TRUE) * runif(10, 1.5, 3.0)
++   beta
++ }
+> 
+> beta_smooth_linear_tent <- function(idx, p, margin, jitter) {
++   half <- sample(15:25, 1)
++   mid  <- sample((margin + half + 1):(p - margin - half), 1)
++   amp  <- runif(1, 2, 3)
++   amp * pmax(0, 1 - abs(idx - mid) / half)
++ }
+> 
+> # Fixed sigma for the mixed scenario. 1.05 (the smooth_two_bump value) made
+> # the bump too narrow for the D2 penalty to have anything to work on; the
+> # tuner set lambda2 to 0 in every replication. 2.5 gives roughly 15 active
+> # positions so the scenario is actually a hybrid.
+> MIXED_SIGMA_BUMP <- 2.5
+> 
+> beta_mixed <- function(idx, p, sigma_bump, margin, jitter) {
++   # sigma_bump accepted for signature compatibility, ignored here
++   sigma_bump <- MIXED_SIGMA_BUMP
++   beta   <- rep(0, p)
++   centre <- sample((p %/% 4):(3 * (p %/% 4)), 1)
++   beta   <- beta + 2.5 * exp(-0.5 * ((idx - centre) / sigma_bump)^2)
++   forbidden  <- max(margin + 1, centre - 15):min(p - margin, centre + 15)
++   candidates <- setdiff((margin + 1):(p - margin), forbidden)
++   if (length(candidates) < 5) candidates <- setdiff(seq_len(p), forbidden)
++   spikes <- sample(candidates, 5)
++   beta[spikes] <- sample(c(-1, 1), 5, replace = TRUE) * runif(5, 1.5, 2.5)
++   beta
++ }
+> 
+> # --- data generation ---------------------------------------------------------
+> ar1_design <- function(n, p, rho) {
++   Z <- matrix(rnorm(n * p), n, p)
++   X <- Z
++   s <- sqrt(1 - rho^2)
++   for (j in 2:p) X[, j] <- rho * X[, j - 1] + s * Z[, j]
++   X
++ }
+> 
+> generate_data <- function(scenario, n, p, n_test, sigma_bump, margin, jitter,
++                           bump_gap, rho, sigma, seed) {
++   scenario <- match.arg(scenario, SCENARIOS)
++   set.seed(seed)
++   idx <- seq_len(p)
++   beta.true <- switch(scenario,
++                       smooth_two_bump    = beta_smooth_two_bump(idx, p, sigma_bump, margin, jitter, bump_gap),
++                       piecewise_constant = beta_piecewise_constant(idx, p, margin, jitter),
++                       sparse_nonsmooth   = beta_sparse_nonsmooth(idx, p, margin, jitter),
++                       smooth_linear_tent = beta_smooth_linear_tent(idx, p, margin, jitter),
++                       mixed              = beta_mixed(idx, p, sigma_bump, margin, jitter))
++   active <- which(abs(beta.true) > ACTIVE_TOL)
++   
++   X_all <- ar1_design(n + n_test, p, rho)
++   tr    <- seq_len(n)
++   ctr   <- colMeans(X_all[tr, , drop = FALSE])
++   scl   <- apply(X_all[tr, , drop = FALSE], 2, sd)
++   X_all <- sweep(sweep(X_all, 2, ctr, "-"), 2, scl, "/")
++   X      <- X_all[tr, , drop = FALSE]
++   X_test <- X_all[-tr, , drop = FALSE]
++   y <- as.vector(X %*% beta.true + rnorm(n, sd = sigma))
++   y <- y - mean(y)
++   
++   signal <- as.vector(X %*% beta.true)
++   snr    <- var(signal) / sigma^2
++   
++   list(X = X, y = y, X_test = X_test, beta.true = beta.true,
++        active = active, snr = snr)
++ }
+> 
+> # --- metrics -----------------------------------------------------------------
+> compute_metrics <- function(beta_hat, beta_true, X_test, method) {
++   if (anyNA(beta_hat)) {
++     return(c(L2 = NA_real_, PE = NA_real_, TPR = NA_real_, FDR = NA_real_,
++              MCC = NA_real_, n_selected = NA_real_))
++   }
++   L2 <- sqrt(sum((beta_hat - beta_true)^2))
++   PE <- mean((X_test %*% (beta_hat - beta_true))^2)
++   
++   detected <- abs(beta_hat) > DETECT_TOL
++   truth    <- abs(beta_true) > ACTIVE_TOL
++   tp <- as.numeric(sum(detected & truth))
++   fp <- as.numeric(sum(detected & !truth))
++   fn <- as.numeric(sum(!detected & truth))
++   tn <- as.numeric(sum(!detected & !truth))
++   n_sel <- tp + fp
++   
++   TPR <- FDR <- MCC <- NA_real_
++   if (method %in% SELECTING_METHODS) {
++     TPR   <- if ((tp + fn) > 0) tp / (tp + fn) else NA_real_
++     FDR   <- if (n_sel > 0) fp / n_sel else NA_real_
++     denom <- sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
++     MCC   <- if (denom > 0) (tp * tn - fp * fn) / denom else 0
++   }
++   c(L2 = L2, PE = PE, TPR = TPR, FDR = FDR, MCC = MCC, n_selected = n_sel)
++ }
+> 
+> # --- config ------------------------------------------------------------------
+> make_cfg <- function(scenario, n = 150, p = 500, n_test = 500,
++                      sigma_bump = 1.05, margin = 20L, jitter = 30L,
++                      bump_gap = 0, rho = 0.7, sigma = 1,
++                      methods = ALL_METHODS, l2_grid = SIM_L2_GRID) {
++   list(scenario = scenario, n = n, p = p, n_test = n_test,
++        sigma_bump = sigma_bump, margin = margin, jitter = jitter,
++        bump_gap = bump_gap, rho = rho, sigma = sigma,
++        methods = methods, l2_grid = l2_grid,
++        tuning = list(EEN_N_L1, EEN_L1_RATIO, EEN_MAXIT_CV, EEN_MAXIT_FINAL,
++                      GLASSO_N_LAMBDA, INNER_NFOLDS, ENET_ALPHAS, RIDGE_GRID,
++                      ACTIVE_TOL, DETECT_TOL, GLASSO_MAXSTEPS,
++                      GAMMA, EPS_WEIGHT, CD_TOL, KKT_TOL, POLISH_MAX,
++                      INTERP_TOL, SFL_N_L1, SFL_L1_RATIO, SFL_RHO, SFL_TOL,
++                      code_version("een_simulation.R")))
++ }
+> 
+> run_replication <- function(seed, cfg) {
++   d <- generate_data(cfg$scenario, cfg$n, cfg$p, cfg$n_test, cfg$sigma_bump,
++                      cfg$margin, cfg$jitter, cfg$bump_gap, cfg$rho, cfg$sigma,
++                      seed)
++   ctx    <- make_ctx(cfg$p, cfg$l2_grid)
++   foldid <- make_foldid(cfg$n, INNER_NFOLDS)
++   
++   rows <- lapply(cfg$methods, function(m) {
++     fit <- fit_method(m, d$X, d$y, foldid, ctx)
++     mt  <- compute_metrics(fit$beta, d$beta.true, d$X_test, m)
++     tv  <- total_variation(fit$beta, ctx$D1_dense)
++     cbind(data.frame(Method = m, t(mt), tv = tv, stringsAsFactors = FALSE),
++           fit_diag(fit))
++   })
++   out <- do.call(rbind, rows)
++   out$n_active <- length(d$active)
++   out$snr      <- d$snr
++   out$scenario <- cfg$scenario
++   out
++ }
+> 
+> run_one_rep <- function(rep_id, cfg) {
++   rr <- tryCatch(run_replication(SEED_OFFSET + rep_id, cfg), error = function(e) {
++     message("replication ", rep_id, " failed: ", conditionMessage(e)); NULL
++   })
++   if (!is.null(rr)) rr$Replication <- rep_id
++   rr
++ }
+> 
+> # --- checkpointing -----------------------------------------------------------
+> checkpoint_dir <- "./checkpoints"
+> if (!dir.exists(checkpoint_dir)) dir.create(checkpoint_dir, recursive = TRUE)
+> 
+> run_simulation <- function(cfg, n_replications = 500, use_parallel = TRUE,
++                            n_cores = NULL, checkpoint = TRUE,
++                            chunk_size = 20, verbose = TRUE) {
++   cp_file <- file.path(checkpoint_dir,
++                        sprintf("sim_%s_%s.rds", cfg$scenario, config_hash(cfg)))
++   results <- NULL; completed <- integer(0)
++   if (checkpoint && file.exists(cp_file)) {
++     cp <- readRDS(cp_file)
++     results <- cp$results; completed <- cp$completed_reps
++     if (verbose) cat("  checkpoint loaded:", length(completed), "reps\n")
++   }
++   need <- setdiff(seq_len(n_replications), completed)
++   
++   cl <- NULL
++   if (length(need) > 0 && use_parallel && length(need) > 1) {
++     if (is.null(n_cores)) n_cores <- max(1, detectCores() - 1)
++     cl <- makeCluster(n_cores)
++     on.exit(try(stopCluster(cl), silent = TRUE), add = TRUE)
++     export_globals(cl)
++   }
++   
++   chunks <- if (length(need)) split(need, ceiling(seq_along(need) / chunk_size)) else list()
++   for (ci in seq_along(chunks)) {
++     reps <- chunks[[ci]]
++     if (verbose) cat("  chunk", ci, "/", length(chunks),
++                      ": reps", min(reps), "-", max(reps), "\n")
++     out <- if (!is.null(cl)) parLapplyLB(cl, reps, run_one_rep, cfg = cfg)
++     else lapply(reps, run_one_rep, cfg = cfg)
++     new <- do.call(rbind, out)
++     if (is.null(new)) next
++     results   <- rbind(results, new)
++     completed <- c(completed, unique(new$Replication))
++     if (checkpoint) saveRDS(list(results = results, completed_reps = completed),
++                             cp_file)
++   }
++   
++   results <- results[results$Replication %in% seq_len(n_replications), ]
++   stopifnot(!anyDuplicated(results[c("Method", "Replication")]))
++   if (length(setdiff(seq_len(n_replications), unique(results$Replication))))
++     warning("Some replications failed entirely; rerun to retry them.")
++   rownames(results) <- NULL
++   results
++ }
+> 
+> # --- summaries ---------------------------------------------------------------
+> summarize_results <- function(results) {
++   results %>%
++     group_by(Method) %>%
++     summarise(
++       n_reps        = n(),
++       n_failed      = sum(Failed),
++       L2_mean       = mean_or_na(L2),  L2_sd  = sd_or_na(L2),
++       L2_median     = median(L2, na.rm = TRUE),
++       PE_mean       = mean_or_na(PE),  PE_sd  = sd_or_na(PE),
++       PE_median     = median(PE, na.rm = TRUE),
++       TPR_mean      = mean_or_na(TPR), TPR_sd = sd_or_na(TPR),
++       FDR_mean      = mean_or_na(FDR), FDR_sd = sd_or_na(FDR),
++       MCC_mean      = mean_or_na(MCC), MCC_sd = sd_or_na(MCC),
++       n_selected    = mean_or_na(n_selected),
++       tv_mean       = mean_or_na(tv),
++       empty_model   = if (Method[1] %in% SELECTING_METHODS)
++         mean(n_selected == 0, na.rm = TRUE) else NA_real_,
++       at_boundary   = mean_or_na(at_boundary),
++       l1_edge_mean  = mean_or_na(l1_edge),
++       l2_edge_mean  = mean_or_na(l2_edge),
++       path_truncated = mean_or_na(path_truncated),
++       nonconv_frac  = mean_or_na(nonconv_frac),
++       n_rho_changes = mean_or_na(n_rho_changes),
++       final_rho     = mean_or_na(final_rho),
++       interp_frac   = mean_or_na(interp_frac),
++       final_nonconv = mean_or_na(1 - final_converged),
++       n_active_mean = mean_or_na(n_active),
++       snr_mean      = mean_or_na(snr),
++       .groups = "drop"
++     ) %>%
++     mutate(across(where(is.numeric), ~ round(.x, 3)))
++ }
+> 
+> # --- significance ------------------------------------------------------------
+> # log transform for positive multiplicative metrics (L2, PE), identity for
+> # bounded metrics (TPR, FDR, MCC). Degenerate cases (all differences equal)
+> # reported as the constant value with NA for the inferential columns.
+> test_significance <- function(results, metric, baseline = "EEN-D2",
++                               transform = c("log", "identity")) {
++   transform <- match.arg(transform)
++   base <- results[results$Method == baseline, c("Replication", metric)]
++   names(base)[2] <- "base"
++   out <- do.call(rbind, lapply(setdiff(unique(results$Method), baseline), function(m) {
++     oth <- results[results$Method == m, c("Replication", metric)]
++     names(oth)[2] <- "oth"
++     pr <- merge(base, oth, by = "Replication")
++     n_before <- nrow(pr)
++     if (transform == "log") {
++       pr <- pr[complete.cases(pr) & pr$base > 0 & pr$oth > 0, ]
++     } else {
++       pr <- pr[complete.cases(pr), ]
++     }
++     if (nrow(pr) < 3) return(NULL)
++     
++     if (transform == "log") {
++       x    <- log(pr$oth) - log(pr$base)
++       degenerate <- all(x == x[1])
++       if (degenerate) {
++         est  <- exp(x[1]); ci <- c(NA_real_, NA_real_); p_t <- NA_real_
++       } else {
++         tt   <- t.test(x)
++         est  <- exp(unname(tt$estimate)); ci <- exp(tt$conf.int); p_t <- tt$p.value
++       }
++       scale_label <- "ratio"
++     } else {
++       x    <- pr$oth - pr$base
++       degenerate <- all(x == x[1])
++       if (degenerate) {
++         est  <- x[1]; ci <- c(NA_real_, NA_real_); p_t <- NA_real_
++       } else {
++         tt   <- t.test(x)
++         est  <- unname(tt$estimate); ci <- tt$conf.int; p_t <- tt$p.value
++       }
++       scale_label <- "diff"
++     }
++     wt <- if (degenerate) NA_real_
++     else tryCatch(wilcox.test(x, mu = 0, exact = FALSE)$p.value,
++                   error = function(e) NA_real_)
++     data.frame(Metric = metric, Comparison = paste(m, "vs", baseline),
++                n_pairs = nrow(pr), n_dropped = n_before - nrow(pr),
++                Scale = scale_label,
++                Estimate = est,
++                CI_lower = ci[1], CI_upper = ci[2],
++                P_t = p_t, P_wilcoxon = wt,
++                Degenerate = degenerate,
++                stringsAsFactors = FALSE)
++   }))
++   out
++ }
+> 
+> # Holm per metric. Degenerate rows excluded from the adjustment.
+> test_scenario <- function(res, baseline = "EEN-D2") {
++   spec <- list(
++     L2  = "log",
++     PE  = "log",
++     TPR = "identity",
++     FDR = "identity",
++     MCC = "identity"
++   )
++   parts <- lapply(names(spec), function(m) {
++     test_significance(res, m, baseline = baseline, transform = spec[[m]])
++   })
++   out <- do.call(rbind, parts)
++   if (is.null(out) || nrow(out) == 0) return(out)
++   
++   higher_is_better <- c("TPR", "MCC")
++   out <- out %>%
++     group_by(Metric) %>%
++     mutate(P_t_holm        = ifelse(Degenerate, NA_real_,
++                                     p.adjust(P_t, "holm")),
++            P_wilcoxon_holm = ifelse(Degenerate, NA_real_,
++                                     p.adjust(P_wilcoxon, "holm"))) %>%
++     ungroup() %>%
++     mutate(
++       comp_bigger   = ifelse(Scale == "ratio", Estimate > 1, Estimate > 0),
++       higher_better = Metric %in% higher_is_better,
++       EEN_favoured  = ifelse(higher_better, !comp_bigger, comp_bigger),
++       Comp_favoured = ifelse(higher_better, comp_bigger, !comp_bigger),
++       EEN_better_sig = !Degenerate & EEN_favoured  & P_t_holm < 0.05,
++       EEN_worse_sig  = !Degenerate & Comp_favoured & P_t_holm < 0.05
++     )
++   out
++ }
+> 
+> # --- plots -------------------------------------------------------------------
+> plot_metric_comparison <- function(results, metric, label,
++                                    direction = c("lower", "higher"),
++                                    hline = NULL) {
++   direction <- match.arg(direction)
++   df <- results[!is.na(results[[metric]]), ]
++   if (nrow(df) == 0) return(NULL)
++   summ <- df %>%
++     group_by(Method) %>%
++     summarise(mean_val = mean(.data[[metric]]),
++               sd_val   = sd(.data[[metric]]), .groups = "drop") %>%
++     mutate(ymin = mean_val - sd_val, ymax = mean_val + sd_val)
++   ord <- if (direction == "lower") order(summ$mean_val) else order(-summ$mean_val)
++   summ$Method <- factor(summ$Method, levels = summ$Method[ord])
++   df$Method   <- factor(df$Method, levels = levels(summ$Method))
++   
++   p <- ggplot(df, aes(x = Method, y = .data[[metric]], fill = Method)) +
++     geom_violin(alpha = 0.5, trim = TRUE, colour = NA)
++   if (!is.null(hline)) {
++     p <- p + geom_hline(yintercept = hline, linetype = "dashed",
++                         colour = "red", alpha = 0.5)
++   }
++   p +
++     geom_pointrange(data = summ,
++                     aes(x = Method, y = mean_val, ymin = ymin, ymax = ymax),
++                     inherit.aes = FALSE, colour = "black") +
++     geom_text(data = summ, aes(x = Method, y = ymax, label = round(mean_val, 3)),
++               inherit.aes = FALSE, vjust = -0.8, size = 3) +
++     theme_minimal(base_size = 11) +
++     labs(x = NULL, y = paste0(label, " (mean \u00b1 1 SD)")) +
++     theme(legend.position = "none",
++           axis.text.x = element_text(angle = 30, hjust = 1)) +
++     scale_fill_manual(values = METHOD_COLORS)
++ }
+> 
+> plot_tradeoff <- function(results) {
++   df <- results[results$Method %in% SELECTING_METHODS &
++                   !is.na(results$FDR) & !is.na(results$L2), ]
++   if (nrow(df) == 0) return(NULL)
++   mm <- aggregate(cbind(L2, FDR) ~ Method, data = df, FUN = mean)
++   ggplot(mm, aes(x = FDR, y = L2, colour = Method, label = Method)) +
++     geom_point(size = 4) +
++     geom_text(vjust = -1, hjust = 0.5, size = 3.5) +
++     coord_cartesian(clip = "off") +
++     theme_minimal(base_size = 11) +
++     labs(x = "Mean FDR (selecting methods only)", y = "Mean L2 error") +
++     scale_colour_manual(values = METHOD_COLORS) +
++     theme(legend.position = "none",
++           plot.margin = margin(t = 20, r = 10, b = 10, l = 10))
++ }
+> 
+> plot_l2_vs_tv <- function(results) {
++   keep <- c("EEN-D2", "EEN-D1", "EN-D2", "Smooth-LASSO",
++             "Trend Filtering", "Fused LASSO", "Adaptive LASSO",
++             "Sparse Fused LASSO")
++   df <- results[results$Method %in% keep & !is.na(results$tv) & !is.na(results$L2), ]
++   if (nrow(df) == 0) return(NULL)
++   mm <- aggregate(cbind(L2, tv) ~ Method, data = df, FUN = mean)
++   ggplot(mm, aes(x = tv, y = L2, colour = Method, label = Method)) +
++     geom_point(size = 4) +
++     geom_text(vjust = -1, hjust = 0.5, size = 3.5) +
++     coord_cartesian(clip = "off") +
++     theme_minimal(base_size = 11) +
++     labs(x = "Mean total variation  || D1 beta ||_1", y = "Mean L2 error") +
++     scale_colour_manual(values = METHOD_COLORS) +
++     theme(legend.position = "none",
++           plot.margin = margin(t = 20, r = 10, b = 10, l = 10))
++ }
+> 
+> plot_coefficients <- function(cfg, label, rep_id = 1) {
++   d <- generate_data(cfg$scenario, cfg$n, cfg$p, cfg$n_test, cfg$sigma_bump,
++                      cfg$margin, cfg$jitter, cfg$bump_gap, cfg$rho, cfg$sigma,
++                      SEED_OFFSET + rep_id)
++   ctx    <- make_ctx(cfg$p, cfg$l2_grid)
++   foldid <- make_foldid(cfg$n, INNER_NFOLDS)
++   fits <- setNames(lapply(cfg$methods, function(m)
++     fit_method(m, d$X, d$y, foldid, ctx)), cfg$methods)
++   est <- do.call(rbind, lapply(cfg$methods, function(m) {
++     data.frame(j = seq_len(cfg$p), beta = fits[[m]]$beta, Method = m,
++                stringsAsFactors = FALSE)
++   }))
++   win <- range(d$active) + c(-15, 15)
++   win <- c(max(1, win[1]), min(cfg$p, win[2]))
++   est <- est[!is.na(est$beta) & est$j >= win[1] & est$j <= win[2], ]
++   est$Method <- factor(est$Method, levels = cfg$methods)
++   tru <- data.frame(j = seq_len(cfg$p), beta = d$beta.true)
++   tru <- tru[tru$j >= win[1] & tru$j <= win[2], ]
++   
++   ggplot(est, aes(x = j, y = beta, colour = Method)) +
++     geom_line(data = tru, aes(x = j, y = beta), inherit.aes = FALSE,
++               colour = "black", linetype = "dashed", linewidth = 0.5) +
++     geom_line(linewidth = 0.5) +
++     facet_wrap(~Method, ncol = 2) +
++     theme_bw(base_size = 11) +
++     labs(x = "Coefficient index j", y = expression(hat(beta)[j])) +
++     theme(legend.position = "none") +
++     scale_colour_manual(values = METHOD_COLORS)
++ }
+> 
+> save_results <- function(df, filename, dir = "simulation_results") {
++   if (!dir.exists(dir)) dir.create(dir, recursive = TRUE)
++   path <- file.path(dir, filename)
++   write.csv(df, path, row.names = FALSE)
++   cat("Saved:", path, "\n")
++ }
+> 
+> analyse_scenario <- function(cfg, label, n_reps, make_plots = TRUE, ...) {
++   res <- run_simulation(cfg, n_replications = n_reps, ...)
++   sm  <- summarize_results(res); sm$Scenario <- label
++   
++   sig <- test_scenario(res)
++   if (!is.null(sig)) sig$Scenario <- label
++   
++   save_results(res, paste0("scenario_", label, "_results.csv"))
++   save_results(sm,  paste0("scenario_", label, "_summary.csv"))
++   if (!is.null(sig))
++     save_results(as.data.frame(sig), paste0("scenario_", label, "_significance.csv"))
++   
++   if (make_plots) {
++     plots <- list(
++       l2    = plot_metric_comparison(res, "L2",  "L2 error", "lower"),
++       pe    = plot_metric_comparison(res, "PE",  "Prediction error", "lower"),
++       fdr   = plot_metric_comparison(res, "FDR", "FDR", "lower", hline = 0.5),
++       tpr   = plot_metric_comparison(res, "TPR", "TPR", "higher"),
++       mcc   = plot_metric_comparison(res, "MCC", "MCC", "higher"),
++       trade = plot_tradeoff(res),
++       l2tv  = plot_l2_vs_tv(res))
++     for (nm in names(plots)) {
++       if (is.null(plots[[nm]])) next
++       ggsave(paste0("simulation_results/scenario_", label, "_", nm, ".pdf"),
++              plots[[nm]], width = 8, height = 5)
++     }
++     tryCatch(
++       ggsave(paste0("simulation_results/scenario_", label, "_coefficients.pdf"),
++              plot_coefficients(cfg, label),
++              width = 10, height = 12),
++       error = function(e)
++         warning("coefficient plot failed for ", label, ": ", conditionMessage(e)))
++   }
++   cat("\n", label, " summary:\n", sep = ""); print(as.data.frame(sm))
++   if (!is.null(sig)) {
++     cat("\n", label, " significance:\n", sep = "")
++     print(as.data.frame(sig)[, c("Metric", "Comparison", "n_pairs",
++                                  "Estimate", "CI_lower", "CI_upper",
++                                  "P_t_holm", "Degenerate",
++                                  "EEN_better_sig", "EEN_worse_sig")])
++   }
++   list(summary = sm, sig = sig)
++ }
+> 
+> # --- main --------------------------------------------------------------------
+> N_REPS          <- 500
+> SIGMA_BUMP      <- 1.05
+> RUN_SENS        <- TRUE
+> SENS_SIGMAS     <- c(2, 3, 5)
+> N_REPS_SENS     <- 500
+> N_CORES         <- max(1, detectCores() - 1)
+> VALIDATE_SOLVER <- TRUE
+> 
+> if (sys.nframe() == 0) {
++   cat("Detected", detectCores(), "cores; using", N_CORES, "\n")
++   cat("code_version =", code_version("een_simulation.R"), "\n")
++   if (VALIDATE_SOLVER) {
++     validate_een_solver()
++     validate_sfl_solver()
++   }
++   if (!dir.exists("simulation_results")) dir.create("simulation_results")
++   writeLines(capture.output(sessionInfo()), "simulation_results/sessionInfo.txt")
++   
++   all_sum <- list(); all_sig <- list()
++   
++   for (sc in SCENARIOS) {
++     cat("\n==================================================\n")
++     cat("Scenario:", sc, "\n")
++     cat("==================================================\n")
++     cfg <- make_cfg(sc, sigma_bump = SIGMA_BUMP)
++     out <- analyse_scenario(cfg, sc, N_REPS, n_cores = N_CORES)
++     all_sum[[sc]] <- out$summary; all_sig[[sc]] <- out$sig
++   }
++   
++   if (RUN_SENS) {
++     for (s in SENS_SIGMAS) {
++       lab <- paste0("smooth_two_bump_sigma", s)
++       cat("\nSensitivity (bump width):", lab, "\n")
++       cfg <- make_cfg("smooth_two_bump", sigma_bump = s)
++       out <- analyse_scenario(cfg, lab, N_REPS_SENS, make_plots = FALSE,
++                               n_cores = N_CORES)
++       all_sum[[lab]] <- out$summary; all_sig[[lab]] <- out$sig
++     }
++   }
++   
++   summ_df <- do.call(rbind, all_sum)
++   sig_df  <- do.call(rbind, all_sig)
++   
++   if (!is.null(sig_df)) {
++     sig_df <- sig_df %>%
++       mutate(Comparison = as.character(Comparison),
++              Metric     = as.character(Metric))
++   }
++   
++   save_results(summ_df, "all_scenarios_summary.csv")
++   if (!is.null(sig_df))
++     save_results(as.data.frame(sig_df), "all_scenarios_significance.csv")
++   cat("\nSimulation complete. code_version =",
++       code_version("een_simulation.R"), "\n")
++ }
+Detected 16 cores; using 15 
+code_version = 218255-94308a 
+validate_een_solver: OK
+validate_sfl_solver: OK (diff 3.33e-09)
+
+==================================================
+Scenario: smooth_two_bump 
+==================================================
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_smooth_two_bump_results.csv 
+Saved: simulation_results/scenario_smooth_two_bump_summary.csv 
+Saved: simulation_results/scenario_smooth_two_bump_significance.csv 
+
+smooth_two_bump summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   0.575 0.169     0.562   0.156 0.076
+2              EEN-D1    500        0   0.460 0.143     0.439   0.150 0.158
+3              EEN-D2    500        0   0.408 0.131     0.376   0.128 0.123
+4               EN-D2    500        0   0.477 0.106     0.465   0.242 0.097
+5         Elastic Net    500        0   0.628 0.134     0.611   0.301 0.107
+6         Fused LASSO    500        0   1.094 0.292     1.041   1.060 0.349
+7               LASSO    500        0   0.632 0.137     0.617   0.296 0.105
+8        Smooth-LASSO    500        0   0.529 0.108     0.516   0.273 0.104
+9  Sparse Fused LASSO    500        0   0.499 0.112     0.488   0.223 0.086
+10    Trend Filtering    500        0   1.240 0.107     1.243   1.711 0.403
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      0.140    0.876  0.074    0.084  0.106    0.891  0.068      9.736   9.646
+2      0.116    0.920  0.075    0.303  0.272    0.772  0.176     18.342   9.960
+3      0.096    0.927  0.077    0.273  0.273    0.793  0.177     18.070   9.564
+4      0.226    0.960  0.058    0.682  0.146    0.524  0.127     36.884  10.199
+5      0.285    0.927  0.070    0.676  0.127    0.524  0.113     33.124  10.980
+6      0.993       NA     NA       NA     NA       NA     NA    497.724   8.930
+7      0.282    0.924  0.070    0.670  0.130    0.528  0.115     32.462  10.968
+8      0.258    0.949  0.065    0.675  0.137    0.529  0.120     34.786  10.592
+9      0.212    0.966  0.054    0.837  0.103    0.355  0.118     78.730   8.723
+10     1.656       NA     NA       NA     NA       NA     NA    498.076  11.253
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0           0            0            0             NA        0.033
+3            0           0            0            0             NA        0.073
+4            0           0            0            0             NA        0.170
+5            0          NA           NA           NA             NA           NA
+6           NA           0           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0           0            0            0             NA        0.068
+9            0           0            0            0             NA        0.001
+10          NA           0           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA        10.024   45.499
+2             NA        NA       0.071             0        10.024   45.499
+3             NA        NA       0.062             0        10.024   45.499
+4             NA        NA       0.455             0        10.024   45.499
+5             NA        NA          NA            NA        10.024   45.499
+6             NA        NA          NA            NA        10.024   45.499
+7             NA        NA          NA            NA        10.024   45.499
+8             NA        NA       0.455             0        10.024   45.499
+9          1.279     1.442          NA             0        10.024   45.499
+10            NA        NA          NA            NA        10.024   45.499
+          Scenario
+1  smooth_two_bump
+2  smooth_two_bump
+3  smooth_two_bump
+4  smooth_two_bump
+5  smooth_two_bump
+6  smooth_two_bump
+7  smooth_two_bump
+8  smooth_two_bump
+9  smooth_two_bump
+10 smooth_two_bump
+
+smooth_two_bump significance:
+   Metric                   Comparison n_pairs      Estimate     CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.1306627076  1.111784849
+2      L2              EN-D2 vs EEN-D2     500  1.1944313496  1.168474101
+3      L2       Smooth-LASSO vs EEN-D2     500  1.3279412571  1.296535962
+4      L2     Adaptive LASSO vs EEN-D2     500  1.4121355697  1.365128160
+5      L2 Sparse Fused LASSO vs EEN-D2     500  1.2485184555  1.220967853
+6      L2              LASSO vs EEN-D2     500  1.5826329099  1.536939795
+7      L2        Elastic Net vs EEN-D2     500  1.5724696880  1.527747052
+8      L2        Fused LASSO vs EEN-D2     500  2.7117627154  2.632080981
+9      L2    Trend Filtering vs EEN-D2     500  3.1664230168  3.086975370
+10     PE             EEN-D1 vs EEN-D2     500  1.1886949561  1.159693520
+11     PE              EN-D2 vs EEN-D2     500  2.2246065111  2.123049063
+12     PE       Smooth-LASSO vs EEN-D2     500  2.5346930817  2.417570650
+13     PE     Adaptive LASSO vs EEN-D2     500  1.3922434637  1.315378514
+14     PE Sparse Fused LASSO vs EEN-D2     500  2.0523821166  1.957837499
+15     PE              LASSO vs EEN-D2     500  2.7697123871  2.635149076
+16     PE        Elastic Net vs EEN-D2     500  2.8107242019  2.674783077
+17     PE        Fused LASSO vs EEN-D2     500 10.0244520592  9.467851516
+18     PE    Trend Filtering vs EEN-D2     500 16.5617443149 15.656098795
+19    TPR             EEN-D1 vs EEN-D2     500 -0.0071636364 -0.010917649
+20    TPR              EN-D2 vs EEN-D2     500  0.0331636364  0.027277100
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.0214545455  0.015632094
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.0509636364 -0.057143421
+23    TPR Sparse Fused LASSO vs EEN-D2     500  0.0385454545  0.032303310
+24    TPR              LASSO vs EEN-D2     500 -0.0033272727 -0.009715282
+25    TPR        Elastic Net vs EEN-D2     500 -0.0003272727 -0.006562669
+26    FDR             EEN-D1 vs EEN-D2     500  0.0300343381  0.021895287
+27    FDR              EN-D2 vs EEN-D2     500  0.4088405656  0.383436454
+28    FDR       Smooth-LASSO vs EEN-D2     500  0.4026304274  0.377351496
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.1889810227 -0.211542292
+30    FDR Sparse Fused LASSO vs EEN-D2     500  0.5640287861  0.538712767
+31    FDR              LASSO vs EEN-D2     500  0.3974564812  0.372658319
+32    FDR        Elastic Net vs EEN-D2     500  0.4031578002  0.378441675
+33    MCC             EEN-D1 vs EEN-D2     500 -0.0206390306 -0.026045101
+34    MCC              EN-D2 vs EEN-D2     500 -0.2682886529 -0.285745094
+35    MCC       Smooth-LASSO vs EEN-D2     500 -0.2640305256 -0.281351180
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.0988337932  0.084102894
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -0.4372889452 -0.455575552
+38    MCC              LASSO vs EEN-D2     500 -0.2649074168 -0.281695660
+39    MCC        Elastic Net vs EEN-D2     500 -0.2688382899 -0.285614056
+       CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.149861109  2.961657e-39      FALSE           TRUE         FALSE
+2   1.220965230  5.406899e-46      FALSE           TRUE         FALSE
+3   1.360107266  5.048972e-81      FALSE           TRUE         FALSE
+4   1.460761653  2.562610e-65      FALSE           TRUE         FALSE
+5   1.276690726  4.183415e-63      FALSE           TRUE         FALSE
+6   1.629684478 1.169699e-116      FALSE           TRUE         FALSE
+7   1.618501516 9.477560e-117      FALSE           TRUE         FALSE
+8   2.793856677 6.029494e-247      FALSE           TRUE         FALSE
+9   3.247915360 1.151684e-307      FALSE           TRUE         FALSE
+10  1.218421655  2.100067e-36      FALSE           TRUE         FALSE
+11  2.331022027 1.034720e-129      FALSE           TRUE         FALSE
+12  2.657489666 2.378780e-151      FALSE           TRUE         FALSE
+13  1.473600064  4.176310e-27      FALSE           TRUE         FALSE
+14  2.151492324 4.307729e-113      FALSE           TRUE         FALSE
+15  2.911147144 8.789963e-158      FALSE           TRUE         FALSE
+16  2.953574294 7.203802e-161      FALSE           TRUE         FALSE
+17 10.613774299 4.940186e-284      FALSE           TRUE         FALSE
+18 17.519777969  0.000000e+00      FALSE           TRUE         FALSE
+19 -0.003409624  5.944853e-04      FALSE           TRUE         FALSE
+20  0.039050172  6.451851e-25      FALSE          FALSE          TRUE
+21  0.027276997  6.848421e-12      FALSE          FALSE          TRUE
+22 -0.044783851  6.645259e-47      FALSE           TRUE         FALSE
+23  0.044787599  4.365603e-29      FALSE          FALSE          TRUE
+24  0.003060737  6.132734e-01      FALSE          FALSE         FALSE
+25  0.005908124  9.179081e-01      FALSE          FALSE         FALSE
+26  0.038173389  1.595959e-12      FALSE           TRUE         FALSE
+27  0.434244677 1.473823e-120      FALSE           TRUE         FALSE
+28  0.427909358 2.763748e-119      FALSE           TRUE         FALSE
+29 -0.166419753  1.253013e-48      FALSE          FALSE          TRUE
+30  0.589344805 3.817399e-172      FALSE           TRUE         FALSE
+31  0.422254643 4.610794e-120      FALSE           TRUE         FALSE
+32  0.427873925 1.956700e-122      FALSE           TRUE         FALSE
+33 -0.015232961  2.925104e-13      FALSE           TRUE         FALSE
+34 -0.250832212 4.301729e-114      FALSE           TRUE         FALSE
+35 -0.246709871 4.505064e-113      FALSE           TRUE         FALSE
+36  0.113564693  5.883755e-34      FALSE          FALSE          TRUE
+37 -0.419002338 1.726221e-184      FALSE           TRUE         FALSE
+38 -0.248119174 1.005120e-117      FALSE           TRUE         FALSE
+39 -0.252062524 7.248461e-120      FALSE           TRUE         FALSE
+
+==================================================
+Scenario: smooth_linear_tent 
+==================================================
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_smooth_linear_tent_results.csv 
+Saved: simulation_results/scenario_smooth_linear_tent_summary.csv 
+Saved: simulation_results/scenario_smooth_linear_tent_significance.csv 
+
+smooth_linear_tent summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   2.223 0.603     2.134   3.756 2.073
+2              EEN-D1    500        0   0.339 0.083     0.322   0.244 0.128
+3              EEN-D2    500        0   0.306 0.079     0.291   0.211 0.140
+4               EN-D2    500        0   0.306 0.056     0.299   0.241 0.093
+5         Elastic Net    500        0   1.155 0.228     1.133   0.883 0.351
+6         Fused LASSO    500        0   0.659 0.071     0.656   0.489 0.131
+7               LASSO    500        0   1.187 0.244     1.170   0.875 0.346
+8        Smooth-LASSO    500        0   0.339 0.058     0.333   0.289 0.107
+9  Sparse Fused LASSO    500        0   0.592 0.069     0.590   0.328 0.113
+10    Trend Filtering    500        0   0.204 0.038     0.200   0.200 0.071
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      3.225    0.819  0.033    0.001  0.006    0.898  0.020     31.950  17.622
+2      0.217    0.989  0.018    0.614  0.203    0.540  0.190    135.188   5.985
+3      0.179    0.995  0.012    0.724  0.156    0.427  0.174    185.604   5.361
+4      0.226    1.000  0.001    0.781  0.071    0.379  0.095    194.856   5.356
+5      0.826    0.963  0.023    0.342  0.092    0.775  0.062     57.620  11.792
+6      0.470       NA     NA       NA     NA       NA     NA    494.280   4.677
+7      0.819    0.962  0.023    0.336  0.092    0.778  0.061     57.026  12.075
+8      0.273    1.000  0.001    0.711  0.092    0.467  0.101    148.568   6.295
+9      0.309    0.989  0.016    0.542  0.177    0.621  0.145     97.024   5.035
+10     0.189       NA     NA       NA     NA       NA     NA    494.300   5.096
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.054       -0.054            0             NA        0.028
+3            0       0.088       -0.088            0             NA        0.022
+4            0       0.000        0.000            0             NA        0.096
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.063
+9            0       0.000        0.000            0             NA        0.002
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA        39.044  453.374
+2             NA        NA       0.166             0        39.044  453.374
+3             NA        NA       0.147             0        39.044  453.374
+4             NA        NA       0.594             0        39.044  453.374
+5             NA        NA          NA            NA        39.044  453.374
+6             NA        NA          NA            NA        39.044  453.374
+7             NA        NA          NA            NA        39.044  453.374
+8             NA        NA       0.558             0        39.044  453.374
+9          0.996      1.04          NA             0        39.044  453.374
+10            NA        NA          NA            NA        39.044  453.374
+             Scenario
+1  smooth_linear_tent
+2  smooth_linear_tent
+3  smooth_linear_tent
+4  smooth_linear_tent
+5  smooth_linear_tent
+6  smooth_linear_tent
+7  smooth_linear_tent
+8  smooth_linear_tent
+9  smooth_linear_tent
+10 smooth_linear_tent
+
+smooth_linear_tent significance:
+   Metric                   Comparison n_pairs     Estimate     CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.110275221  1.095097093
+2      L2              EN-D2 vs EEN-D2     500  1.013686683  0.993696338
+3      L2       Smooth-LASSO vs EEN-D2     500  1.125863818  1.102785061
+4      L2     Adaptive LASSO vs EEN-D2     500  7.207378272  6.991336117
+5      L2 Sparse Fused LASSO vs EEN-D2     500  1.978013092  1.936934997
+6      L2              LASSO vs EEN-D2     500  3.908462840  3.805233420
+7      L2        Elastic Net vs EEN-D2     500  3.809768914  3.711683120
+8      L2        Fused LASSO vs EEN-D2     500  2.204041898  2.158961475
+9      L2    Trend Filtering vs EEN-D2     500  0.674427676  0.657027093
+10     PE             EEN-D1 vs EEN-D2     500  1.201106265  1.166395027
+11     PE              EN-D2 vs EEN-D2     500  1.259287498  1.204971946
+12     PE       Smooth-LASSO vs EEN-D2     500  1.510475397  1.443950912
+13     PE     Adaptive LASSO vs EEN-D2     500 18.289834395 17.250887186
+14     PE Sparse Fused LASSO vs EEN-D2     500  1.734727469  1.656259824
+15     PE              LASSO vs EEN-D2     500  4.530300013  4.307868147
+16     PE        Elastic Net vs EEN-D2     500  4.570779918  4.346875240
+17     PE        Fused LASSO vs EEN-D2     500  2.632868696  2.504063232
+18     PE    Trend Filtering vs EEN-D2     500  1.043975369  0.983412384
+19    TPR             EEN-D1 vs EEN-D2     500 -0.006039995 -0.007370723
+20    TPR              EN-D2 vs EEN-D2     500  0.004415383  0.003347670
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.004422221  0.003355913
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.176103509 -0.179250732
+23    TPR Sparse Fused LASSO vs EEN-D2     500 -0.006038427 -0.007738634
+24    TPR              LASSO vs EEN-D2     500 -0.033422407 -0.035645646
+25    TPR        Elastic Net vs EEN-D2     500 -0.032440954 -0.034683539
+26    FDR             EEN-D1 vs EEN-D2     500 -0.110166330 -0.121022064
+27    FDR              EN-D2 vs EEN-D2     500  0.056663349  0.042347413
+28    FDR       Smooth-LASSO vs EEN-D2     500 -0.012662045 -0.027079414
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.723108922 -0.736841781
+30    FDR Sparse Fused LASSO vs EEN-D2     500 -0.182315180 -0.201399214
+31    FDR              LASSO vs EEN-D2     500 -0.388172708 -0.403604869
+32    FDR        Elastic Net vs EEN-D2     500 -0.382382933 -0.397902585
+33    MCC             EEN-D1 vs EEN-D2     500  0.113135448  0.103535271
+34    MCC              EN-D2 vs EEN-D2     500 -0.047221058 -0.063215448
+35    MCC       Smooth-LASSO vs EEN-D2     500  0.040025818  0.024099529
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.471042886  0.456035036
+37    MCC Sparse Fused LASSO vs EEN-D2     500  0.194552622  0.176095237
+38    MCC              LASSO vs EEN-D2     500  0.351417972  0.335496635
+39    MCC        Elastic Net vs EEN-D2     500  0.347913857  0.331936847
+       CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.125663718  1.832555e-41      FALSE           TRUE         FALSE
+2   1.034079177  1.805480e-01      FALSE          FALSE         FALSE
+3   1.149425561  5.252832e-26      FALSE           TRUE         FALSE
+4   7.430096434  0.000000e+00      FALSE           TRUE         FALSE
+5   2.019962362 1.383975e-241      FALSE           TRUE         FALSE
+6   4.014492696  0.000000e+00      FALSE           TRUE         FALSE
+7   3.910446746  0.000000e+00      FALSE           TRUE         FALSE
+8   2.250063628 2.002737e-273      FALSE           TRUE         FALSE
+9   0.692289093 2.392783e-111      FALSE          FALSE          TRUE
+10  1.236850489  5.555212e-30      FALSE           TRUE         FALSE
+11  1.316051389  2.741709e-22      FALSE           TRUE         FALSE
+12  1.580064740  1.535940e-55      FALSE           TRUE         FALSE
+13 19.391352955  0.000000e+00      FALSE           TRUE         FALSE
+14  1.816912629  1.691821e-81      FALSE           TRUE         FALSE
+15  4.764216896 3.663470e-226      FALSE           TRUE         FALSE
+16  4.806217779 1.150806e-227      FALSE           TRUE         FALSE
+17  2.768299731 2.752580e-148      FALSE           TRUE         FALSE
+18  1.108268096  1.577424e-01      FALSE          FALSE         FALSE
+19 -0.004709268  3.607322e-17      FALSE           TRUE         FALSE
+20  0.005483097  8.980807e-15      FALSE          FALSE          TRUE
+21  0.005488529  8.980807e-15      FALSE          FALSE          TRUE
+22 -0.172956286  0.000000e+00      FALSE           TRUE         FALSE
+23 -0.004338219  9.576032e-12      FALSE           TRUE         FALSE
+24 -0.031199168 7.643712e-111      FALSE           TRUE         FALSE
+25 -0.030198369 1.093588e-105      FALSE           TRUE         FALSE
+26 -0.099310595  6.914438e-65      FALSE          FALSE          TRUE
+27  0.070979285  8.607508e-14      FALSE           TRUE         FALSE
+28  0.001755324  8.505247e-02      FALSE          FALSE         FALSE
+29 -0.709376062  0.000000e+00      FALSE          FALSE          TRUE
+30 -0.163231147  2.191888e-59      FALSE          FALSE          TRUE
+31 -0.372740546 1.399366e-193      FALSE          FALSE          TRUE
+32 -0.366863280 5.979131e-190      FALSE          FALSE          TRUE
+33  0.122735625  1.717835e-80      FALSE          FALSE          TRUE
+34 -0.031226668  2.349296e-08      FALSE           TRUE         FALSE
+35  0.055952107  1.079637e-06      FALSE          FALSE          TRUE
+36  0.486050737 1.018352e-234      FALSE          FALSE          TRUE
+37  0.213010006  9.612554e-69      FALSE          FALSE          TRUE
+38  0.367339310 1.319655e-170      FALSE          FALSE          TRUE
+39  0.363890866 2.239258e-168      FALSE          FALSE          TRUE
+
+==================================================
+Scenario: piecewise_constant 
+==================================================
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_piecewise_constant_results.csv 
+Saved: simulation_results/scenario_piecewise_constant_summary.csv 
+Saved: simulation_results/scenario_piecewise_constant_significance.csv 
+
+piecewise_constant summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   1.566 0.442     1.524   1.459 0.839
+2              EEN-D1    500        0   0.883 0.210     0.858   0.414 0.284
+3              EEN-D2    500        0   0.882 0.208     0.853   0.406 0.269
+4               EN-D2    500        0   0.965 0.163     0.949   0.625 0.193
+5         Elastic Net    500        0   0.961 0.158     0.949   0.609 0.187
+6         Fused LASSO    500        0   0.465 0.093     0.462   0.432 0.132
+7               LASSO    500        0   0.961 0.159     0.951   0.604 0.186
+8        Smooth-LASSO    500        0   0.969 0.159     0.954   0.630 0.193
+9  Sparse Fused LASSO    500        0   0.372 0.092     0.365   0.223 0.086
+10    Trend Filtering    500        0   3.021 0.307     2.983   6.885 1.674
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      1.256    0.998  0.008    0.007  0.016    0.995  0.010     26.132  19.501
+2      0.345    1.000  0.000    0.299  0.205    0.814  0.147     42.958  17.642
+3      0.334    1.000  0.000    0.297  0.206    0.816  0.148     42.854  17.617
+4      0.592    1.000  0.000    0.555  0.115    0.637  0.093     62.510  18.810
+5      0.582    1.000  0.000    0.466  0.083    0.711  0.061     49.840  18.559
+6      0.421       NA     NA       NA     NA       NA     NA    495.316  12.025
+7      0.576    1.000  0.000    0.464  0.083    0.712  0.061     49.638  18.571
+8      0.598    1.000  0.000    0.557  0.110    0.636  0.089     62.336  18.925
+9      0.213    1.000  0.000    0.646  0.154    0.547  0.138     87.360  12.211
+10     6.777       NA     NA       NA     NA       NA     NA    498.998  18.607
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.022       -0.022            0             NA        0.034
+3            0       0.022       -0.022            0             NA        0.057
+4            0       0.000        0.000            0             NA        0.142
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.066
+9            0       0.000        0.000            0             NA        0.002
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA            26  442.965
+2             NA        NA       0.196             0            26  442.965
+3             NA        NA       0.173             0            26  442.965
+4             NA        NA       0.544             0            26  442.965
+5             NA        NA          NA            NA            26  442.965
+6             NA        NA          NA            NA            26  442.965
+7             NA        NA          NA            NA            26  442.965
+8             NA        NA       0.526             0            26  442.965
+9          1.007     1.662          NA             0            26  442.965
+10            NA        NA          NA            NA            26  442.965
+             Scenario
+1  piecewise_constant
+2  piecewise_constant
+3  piecewise_constant
+4  piecewise_constant
+5  piecewise_constant
+6  piecewise_constant
+7  piecewise_constant
+8  piecewise_constant
+9  piecewise_constant
+10 piecewise_constant
+
+piecewise_constant significance:
+   Metric                   Comparison n_pairs     Estimate     CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.001511863  0.995213755
+2      L2              EN-D2 vs EEN-D2     500  1.106082704  1.088658712
+3      L2       Smooth-LASSO vs EEN-D2     500  1.111366718  1.094062631
+4      L2     Adaptive LASSO vs EEN-D2     500  1.752852511  1.709909586
+5      L2 Sparse Fused LASSO vs EEN-D2     500  0.419950852  0.409544597
+6      L2              LASSO vs EEN-D2     500  1.102235250  1.084909000
+7      L2        Elastic Net vs EEN-D2     500  1.102127498  1.084823694
+8      L2        Fused LASSO vs EEN-D2     500  0.529980900  0.517475200
+9      L2    Trend Filtering vs EEN-D2     500  3.494141125  3.420983769
+10     PE             EEN-D1 vs EEN-D2     500  1.016368041  1.006184432
+11     PE              EN-D2 vs EEN-D2     500  1.673640837  1.613508330
+12     PE       Smooth-LASSO vs EEN-D2     500  1.688143977  1.627620248
+13     PE     Adaptive LASSO vs EEN-D2     500  3.572066205  3.399227150
+14     PE Sparse Fused LASSO vs EEN-D2     500  0.580035255  0.555606197
+15     PE              LASSO vs EEN-D2     500  1.618846464  1.562323628
+16     PE        Elastic Net vs EEN-D2     500  1.633345582  1.576320110
+17     PE        Fused LASSO vs EEN-D2     500  1.155926872  1.105766851
+18     PE    Trend Filtering vs EEN-D2     500 18.777692321 17.935827686
+19    TPR             EEN-D1 vs EEN-D2     500  0.000000000           NA
+20    TPR              EN-D2 vs EEN-D2     500  0.000000000           NA
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.000000000           NA
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.001846154 -0.002569287
+23    TPR Sparse Fused LASSO vs EEN-D2     500  0.000000000           NA
+24    TPR              LASSO vs EEN-D2     500  0.000000000           NA
+25    TPR        Elastic Net vs EEN-D2     500  0.000000000           NA
+26    FDR             EEN-D1 vs EEN-D2     500  0.002394747 -0.002861530
+27    FDR              EN-D2 vs EEN-D2     500  0.258725830  0.239798593
+28    FDR       Smooth-LASSO vs EEN-D2     500  0.259926338  0.241329697
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.290013189 -0.308098145
+30    FDR Sparse Fused LASSO vs EEN-D2     500  0.349147008  0.327763299
+31    FDR              LASSO vs EEN-D2     500  0.167001599  0.148171785
+32    FDR        Elastic Net vs EEN-D2     500  0.169310589  0.150541582
+33    MCC             EEN-D1 vs EEN-D2     500 -0.001415373 -0.004933535
+34    MCC              EN-D2 vs EEN-D2     500 -0.178872710 -0.192903844
+35    MCC       Smooth-LASSO vs EEN-D2     500 -0.179315938 -0.193055258
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.179841698  0.166884546
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -0.268181846 -0.284969838
+38    MCC              LASSO vs EEN-D2     500 -0.103460405 -0.117045825
+39    MCC        Elastic Net vs EEN-D2     500 -0.105133395 -0.118684037
+       CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.007849828  6.382001e-01      FALSE          FALSE         FALSE
+2   1.123785568  1.113595e-30      FALSE           TRUE         FALSE
+3   1.128944492  1.010807e-33      FALSE           TRUE         FALSE
+4   1.796873911 6.959574e-175      FALSE           TRUE         FALSE
+5   0.430621522 2.055105e-253      FALSE          FALSE          TRUE
+6   1.119838204  3.813145e-29      FALSE           TRUE         FALSE
+7   1.119707312  3.813145e-29      FALSE           TRUE         FALSE
+8   0.542788823 1.361719e-203      FALSE          FALSE          TRUE
+9   3.568862943  0.000000e+00      FALSE           TRUE         FALSE
+10  1.026654718  1.631056e-03      FALSE           TRUE         FALSE
+11  1.736014373 5.702647e-102      FALSE           TRUE         FALSE
+12  1.750918306 2.169956e-104      FALSE           TRUE         FALSE
+13  3.753693533 3.958023e-197      FALSE           TRUE         FALSE
+14  0.605538418  6.246073e-89      FALSE          FALSE          TRUE
+15  1.677414223  2.843148e-97      FALSE           TRUE         FALSE
+16  1.692434026  1.543218e-99      FALSE           TRUE         FALSE
+17  1.208362261  6.456834e-10      FALSE           TRUE         FALSE
+18 19.659072057  0.000000e+00      FALSE           TRUE         FALSE
+19           NA            NA       TRUE          FALSE         FALSE
+20           NA            NA       TRUE          FALSE         FALSE
+21           NA            NA       TRUE          FALSE         FALSE
+22 -0.001123021  7.348717e-07      FALSE           TRUE         FALSE
+23           NA            NA       TRUE          FALSE         FALSE
+24           NA            NA       TRUE          FALSE         FALSE
+25           NA            NA       TRUE          FALSE         FALSE
+26  0.007651024  3.711513e-01      FALSE          FALSE         FALSE
+27  0.277653068  2.353763e-98      FALSE           TRUE         FALSE
+28  0.278522980 3.879538e-101      FALSE           TRUE         FALSE
+29 -0.271928232 5.799160e-120      FALSE          FALSE          TRUE
+30  0.370530717 1.635572e-122      FALSE           TRUE         FALSE
+31  0.185831413  3.646903e-53      FALSE           TRUE         FALSE
+32  0.188079596  2.127598e-54      FALSE           TRUE         FALSE
+33  0.002102790  4.296583e-01      FALSE          FALSE         FALSE
+34 -0.164841575  1.161348e-89      FALSE           TRUE         FALSE
+35 -0.165576618  1.960842e-92      FALSE           TRUE         FALSE
+36  0.192798850 3.784410e-100      FALSE          FALSE          TRUE
+37 -0.251393854 2.424379e-119      FALSE           TRUE         FALSE
+38 -0.089874986  8.830239e-42      FALSE           TRUE         FALSE
+39 -0.091582754  7.109275e-43      FALSE           TRUE         FALSE
+
+==================================================
+Scenario: sparse_nonsmooth 
+==================================================
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_sparse_nonsmooth_results.csv 
+Saved: simulation_results/scenario_sparse_nonsmooth_summary.csv 
+Saved: simulation_results/scenario_sparse_nonsmooth_significance.csv 
+
+sparse_nonsmooth summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   0.622 0.330     0.555   0.300 0.309
+2              EEN-D1    500        0   0.676 0.361     0.589   0.370 0.413
+3              EEN-D2    500        0   0.676 0.361     0.589   0.370 0.413
+4               EN-D2    500        0   0.870 0.170     0.852   0.574 0.197
+5         Elastic Net    500        0   0.896 0.174     0.879   0.602 0.207
+6         Fused LASSO    500        0   6.489 0.459     6.476  24.457 5.867
+7               LASSO    500        0   0.866 0.168     0.849   0.569 0.196
+8        Smooth-LASSO    500        0   0.870 0.170     0.852   0.574 0.197
+9  Sparse Fused LASSO    500        0   2.143 0.505     2.044   2.516 1.048
+10    Trend Filtering    500        0   6.640 0.436     6.620  30.553 6.553
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      0.239    0.998  0.014    0.466  0.171    0.714  0.120     20.740  42.975
+2      0.261    0.998  0.013    0.543  0.216    0.644  0.173     29.706  43.991
+3      0.261    0.998  0.013    0.543  0.216    0.644  0.174     29.728  43.994
+4      0.550    1.000  0.000    0.803  0.056    0.420  0.065     54.740  44.211
+5      0.575    1.000  0.000    0.810  0.051    0.412  0.062     56.528  44.197
+6     23.993       NA     NA       NA     NA       NA     NA    499.402  12.570
+7      0.539    1.000  0.000    0.801  0.055    0.422  0.064     54.144  44.105
+8      0.550    1.000  0.000    0.803  0.056    0.420  0.065     54.740  44.211
+9      2.266    1.000  0.000    0.959  0.005    0.147  0.017    244.946  39.651
+10    29.719       NA     NA       NA     NA       NA     NA    499.420  13.224
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.000        0.000            0             NA        0.046
+3            0       0.000        0.000            0             NA        0.103
+4            0       0.000        0.000            0             NA        0.189
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.075
+9            0       0.008       -0.008            0             NA        0.036
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA            10   52.934
+2             NA        NA       0.273             0            10   52.934
+3             NA        NA       0.244             0            10   52.934
+4             NA        NA       0.454             0            10   52.934
+5             NA        NA          NA            NA            10   52.934
+6             NA        NA          NA            NA            10   52.934
+7             NA        NA          NA            NA            10   52.934
+8             NA        NA       0.454             0            10   52.934
+9          1.201     0.673          NA             0            10   52.934
+10            NA        NA          NA            NA            10   52.934
+           Scenario
+1  sparse_nonsmooth
+2  sparse_nonsmooth
+3  sparse_nonsmooth
+4  sparse_nonsmooth
+5  sparse_nonsmooth
+6  sparse_nonsmooth
+7  sparse_nonsmooth
+8  sparse_nonsmooth
+9  sparse_nonsmooth
+10 sparse_nonsmooth
+
+sparse_nonsmooth significance:
+   Metric                   Comparison n_pairs      Estimate      CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.000136e+00  9.999298e-01
+2      L2              EN-D2 vs EEN-D2     500  1.381695e+00  1.346004e+00
+3      L2       Smooth-LASSO vs EEN-D2     500  1.381695e+00  1.346004e+00
+4      L2     Adaptive LASSO vs EEN-D2     500  9.300578e-01  9.136129e-01
+5      L2 Sparse Fused LASSO vs EEN-D2     500  3.376854e+00  3.268218e+00
+6      L2              LASSO vs EEN-D2     500  1.375262e+00  1.339822e+00
+7      L2        Elastic Net vs EEN-D2     500  1.423557e+00  1.386596e+00
+8      L2        Fused LASSO vs EEN-D2     500  1.047029e+01  1.011735e+01
+9      L2    Trend Filtering vs EEN-D2     500  1.071964e+01  1.035832e+01
+10     PE             EEN-D1 vs EEN-D2     500  9.998946e-01  9.992635e-01
+11     PE              EN-D2 vs EEN-D2     500  1.951081e+00  1.858649e+00
+12     PE       Smooth-LASSO vs EEN-D2     500  1.951081e+00  1.858649e+00
+13     PE     Adaptive LASSO vs EEN-D2     500  8.645495e-01  8.348933e-01
+14     PE Sparse Fused LASSO vs EEN-D2     500  8.383416e+00  7.911599e+00
+15     PE              LASSO vs EEN-D2     500  1.933335e+00  1.842566e+00
+16     PE        Elastic Net vs EEN-D2     500  2.043156e+00  1.946322e+00
+17     PE        Fused LASSO vs EEN-D2     500  8.547754e+01  8.034225e+01
+18     PE    Trend Filtering vs EEN-D2     500  1.073670e+02  1.008702e+02
+19    TPR             EEN-D1 vs EEN-D2     500  0.000000e+00            NA
+20    TPR              EN-D2 vs EEN-D2     500  1.600000e-03  4.964043e-04
+21    TPR       Smooth-LASSO vs EEN-D2     500  1.600000e-03  4.964043e-04
+22    TPR     Adaptive LASSO vs EEN-D2     500 -4.000000e-04 -9.551523e-04
+23    TPR Sparse Fused LASSO vs EEN-D2     500  1.600000e-03  4.964043e-04
+24    TPR              LASSO vs EEN-D2     500  1.600000e-03  4.964043e-04
+25    TPR        Elastic Net vs EEN-D2     500  1.600000e-03  4.964043e-04
+26    FDR             EEN-D1 vs EEN-D2     500 -1.902834e-04 -6.788220e-04
+27    FDR              EN-D2 vs EEN-D2     500  2.598649e-01  2.410281e-01
+28    FDR       Smooth-LASSO vs EEN-D2     500  2.598649e-01  2.410281e-01
+29    FDR     Adaptive LASSO vs EEN-D2     500 -7.734250e-02 -8.943012e-02
+30    FDR Sparse Fused LASSO vs EEN-D2     500  4.153124e-01  3.963104e-01
+31    FDR              LASSO vs EEN-D2     500  2.581085e-01  2.395692e-01
+32    FDR        Elastic Net vs EEN-D2     500  2.668995e-01  2.483016e-01
+33    MCC             EEN-D1 vs EEN-D2     500  1.858380e-04 -2.600589e-04
+34    MCC              EN-D2 vs EEN-D2     500 -2.244164e-01 -2.397437e-01
+35    MCC       Smooth-LASSO vs EEN-D2     500 -2.244164e-01 -2.397437e-01
+36    MCC     Adaptive LASSO vs EEN-D2     500  6.942086e-02  5.905292e-02
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -4.974604e-01 -5.127322e-01
+38    MCC              LASSO vs EEN-D2     500 -2.221418e-01 -2.371333e-01
+39    MCC        Elastic Net vs EEN-D2     500 -2.325618e-01 -2.476025e-01
+        CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.000342e+00  1.956004e-01      FALSE          FALSE         FALSE
+2   1.418331e+00  8.040822e-86      FALSE           TRUE         FALSE
+3   1.418331e+00  8.040822e-86      FALSE           TRUE         FALSE
+4   9.467987e-01  1.944892e-14      FALSE          FALSE          TRUE
+5   3.489100e+00 5.915905e-268      FALSE           TRUE         FALSE
+6   1.411639e+00  1.267841e-84      FALSE           TRUE         FALSE
+7   1.461504e+00  7.093404e-96      FALSE           TRUE         FALSE
+8   1.083553e+01  0.000000e+00      FALSE           TRUE         FALSE
+9   1.109357e+01  0.000000e+00      FALSE           TRUE         FALSE
+10  1.000526e+00  7.430052e-01      FALSE          FALSE         FALSE
+11  2.048109e+00  3.245503e-99      FALSE           TRUE         FALSE
+12  2.048109e+00  3.245503e-99      FALSE           TRUE         FALSE
+13  8.952592e-01  4.326817e-15      FALSE          FALSE          TRUE
+14  8.883370e+00 3.167587e-265      FALSE           TRUE         FALSE
+15  2.028575e+00  7.460554e-99      FALSE           TRUE         FALSE
+16  2.144808e+00 6.455426e-108      FALSE           TRUE         FALSE
+17  9.094107e+01  0.000000e+00      FALSE           TRUE         FALSE
+18  1.142823e+02  0.000000e+00      FALSE           TRUE         FALSE
+19            NA            NA       TRUE          FALSE         FALSE
+20  2.703596e-03  2.744557e-02      FALSE          FALSE          TRUE
+21  2.703596e-03  2.744557e-02      FALSE          FALSE          TRUE
+22  1.551523e-04  1.575069e-01      FALSE          FALSE         FALSE
+23  2.703596e-03  2.744557e-02      FALSE          FALSE          TRUE
+24  2.703596e-03  2.744557e-02      FALSE          FALSE          TRUE
+25  2.703596e-03  2.744557e-02      FALSE          FALSE          TRUE
+26  2.982552e-04  4.444830e-01      FALSE          FALSE         FALSE
+27  2.787018e-01  1.547623e-99      FALSE           TRUE         FALSE
+28  2.787018e-01  1.547623e-99      FALSE           TRUE         FALSE
+29 -6.525487e-02  2.227245e-31      FALSE          FALSE          TRUE
+30  4.343144e-01 7.390616e-169      FALSE           TRUE         FALSE
+31  2.766478e-01 1.262561e-100      FALSE           TRUE         FALSE
+32  2.854973e-01 1.525096e-104      FALSE           TRUE         FALSE
+33  6.317348e-04  4.132646e-01      FALSE          FALSE         FALSE
+34 -2.090891e-01 2.065079e-107      FALSE           TRUE         FALSE
+35 -2.090891e-01 2.065079e-107      FALSE           TRUE         FALSE
+36  7.978880e-02  7.644642e-34      FALSE          FALSE          TRUE
+37 -4.821885e-01 7.298538e-242      FALSE           TRUE         FALSE
+38 -2.071503e-01 6.091694e-109      FALSE           TRUE         FALSE
+39 -2.175211e-01 9.141756e-115      FALSE           TRUE         FALSE
+
+==================================================
+Scenario: mixed 
+==================================================
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_mixed_results.csv 
+Saved: simulation_results/scenario_mixed_summary.csv 
+Saved: simulation_results/scenario_mixed_significance.csv 
+
+mixed summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   1.232 0.408     1.159   1.280 0.684
+2              EEN-D1    500        0   0.792 0.239     0.743   0.407 0.274
+3              EEN-D2    500        0   0.794 0.241     0.743   0.410 0.276
+4               EN-D2    500        0   0.867 0.157     0.860   0.539 0.178
+5         Elastic Net    500        0   0.863 0.151     0.857   0.530 0.163
+6         Fused LASSO    500        0   4.022 0.344     4.038   8.738 2.020
+7               LASSO    500        0   0.857 0.150     0.849   0.522 0.161
+8        Smooth-LASSO    500        0   0.867 0.158     0.860   0.539 0.179
+9  Sparse Fused LASSO    500        0   1.480 0.304     1.466   1.182 0.409
+10    Trend Filtering    500        0   4.071 0.309     4.079  11.409 2.564
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      1.121    0.839  0.049    0.028  0.044    0.900  0.037     15.562  22.010
+2      0.331    0.929  0.046    0.434  0.226    0.693  0.158     37.082  26.127
+3      0.332    0.929  0.046    0.434  0.226    0.693  0.159     37.166  26.122
+4      0.520    0.956  0.039    0.654  0.093    0.547  0.082     53.318  26.119
+5      0.508    0.956  0.039    0.649  0.077    0.553  0.068     51.274  25.801
+6      8.560       NA     NA       NA     NA       NA     NA    499.072  11.747
+7      0.501    0.956  0.039    0.645  0.079    0.557  0.069     50.630  25.793
+8      0.520    0.956  0.039    0.654  0.093    0.547  0.082     53.340  26.126
+9      1.129    0.986  0.026    0.910  0.016    0.231  0.036    203.420  22.311
+10    11.099       NA     NA       NA     NA       NA     NA    499.172  13.881
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.008       -0.008            0             NA        0.029
+3            0       0.008       -0.008            0             NA        0.052
+4            0       0.000        0.000            0             NA        0.143
+5            0          NA           NA           NA             NA           NA
+6           NA       0.002           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.065
+9            0       0.002       -0.002            0             NA        0.013
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA            18  134.809
+2             NA        NA       0.051             0            18  134.809
+3             NA        NA       0.045             0            18  134.809
+4             NA        NA       0.460             0            18  134.809
+5             NA        NA          NA            NA            18  134.809
+6             NA        NA          NA            NA            18  134.809
+7             NA        NA          NA            NA            18  134.809
+8             NA        NA       0.455             0            18  134.809
+9           1.05     0.952          NA             0            18  134.809
+10            NA        NA          NA            NA            18  134.809
+   Scenario
+1     mixed
+2     mixed
+3     mixed
+4     mixed
+5     mixed
+6     mixed
+7     mixed
+8     mixed
+9     mixed
+10    mixed
+
+mixed significance:
+   Metric                   Comparison n_pairs      Estimate      CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  0.9980686839  0.9961010102
+2      L2              EN-D2 vs EEN-D2     500  1.1142222371  1.0953544340
+3      L2       Smooth-LASSO vs EEN-D2     500  1.1139992241  1.0952088902
+4      L2     Adaptive LASSO vs EEN-D2     500  1.5404421255  1.5067863081
+5      L2 Sparse Fused LASSO vs EEN-D2     500  1.8926435581  1.8474597188
+6      L2              LASSO vs EEN-D2     500  1.1017889826  1.0829835702
+7      L2        Elastic Net vs EEN-D2     500  1.1100072966  1.0910467665
+8      L2        Fused LASSO vs EEN-D2     500  5.2296242328  5.1093099507
+9      L2    Trend Filtering vs EEN-D2     500  5.2973700674  5.1770156355
+10     PE             EEN-D1 vs EEN-D2     500  0.9956940682  0.9915042897
+11     PE              EN-D2 vs EEN-D2     500  1.4481507212  1.3949234818
+12     PE       Smooth-LASSO vs EEN-D2     500  1.4478104852  1.3946696876
+13     PE     Adaptive LASSO vs EEN-D2     500  3.2365038517  3.1003102359
+14     PE Sparse Fused LASSO vs EEN-D2     500  3.1711411413  3.0297036075
+15     PE              LASSO vs EEN-D2     500  1.4101355763  1.3579318887
+16     PE        Elastic Net vs EEN-D2     500  1.4333734257  1.3803560475
+17     PE        Fused LASSO vs EEN-D2     500 24.1084995022 22.9592995081
+18     PE    Trend Filtering vs EEN-D2     500 31.5410180992 30.0246621025
+19    TPR             EEN-D1 vs EEN-D2     500  0.0000000000 -0.0003090366
+20    TPR              EN-D2 vs EEN-D2     500  0.0270000000  0.0231842923
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.0268888889  0.0230733689
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.0903333333 -0.0955826914
+23    TPR Sparse Fused LASSO vs EEN-D2     500  0.0567777778  0.0525025712
+24    TPR              LASSO vs EEN-D2     500  0.0265555556  0.0227033796
+25    TPR        Elastic Net vs EEN-D2     500  0.0268888889  0.0230112980
+26    FDR             EEN-D1 vs EEN-D2     500 -0.0006115874 -0.0016444108
+27    FDR              EN-D2 vs EEN-D2     500  0.2201649349  0.2003276123
+28    FDR       Smooth-LASSO vs EEN-D2     500  0.2201605509  0.2003291373
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.4065716585 -0.4263963463
+30    FDR Sparse Fused LASSO vs EEN-D2     500  0.4759597450  0.4560900541
+31    FDR              LASSO vs EEN-D2     500  0.2105355567  0.1909357335
+32    FDR        Elastic Net vs EEN-D2     500  0.2152736089  0.1957266373
+33    MCC             EEN-D1 vs EEN-D2     500  0.0005746225 -0.0001444916
+34    MCC              EN-D2 vs EEN-D2     500 -0.1458717984 -0.1601279013
+35    MCC       Smooth-LASSO vs EEN-D2     500 -0.1459292584 -0.1601766242
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.2067241204  0.1927858298
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -0.4616072507 -0.4756664324
+38    MCC              LASSO vs EEN-D2     500 -0.1355500205 -0.1495413552
+39    MCC        Elastic Net vs EEN-D2     500 -0.1395301031 -0.1534525220
+        CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.0000402444  5.483973e-02      FALSE          FALSE         FALSE
+2   1.1334150436  1.532186e-30      FALSE           TRUE         FALSE
+3   1.1331119409  1.492281e-30      FALSE           TRUE         FALSE
+4   1.5748496846 1.926110e-150      FALSE           TRUE         FALSE
+5   1.9389324713 2.602864e-202      FALSE           TRUE         FALSE
+6   1.1209209406  2.724880e-25      FALSE           TRUE         FALSE
+7   1.1292973283  1.901907e-28      FALSE           TRUE         FALSE
+8   5.3527716815  0.000000e+00      FALSE           TRUE         FALSE
+9   5.4205224799  0.000000e+00      FALSE           TRUE         FALSE
+10  0.9999015514  4.490500e-02      FALSE          FALSE          TRUE
+11  1.5034089960  2.133234e-62      FALSE           TRUE         FALSE
+12  1.5029760950  2.133234e-62      FALSE           TRUE         FALSE
+13  3.3786803206 1.393297e-208      FALSE           TRUE         FALSE
+14  3.3191814912 1.382542e-194      FALSE           TRUE         FALSE
+15  1.4643461576  2.054623e-55      FALSE           TRUE         FALSE
+16  1.4884271208  2.223921e-59      FALSE           TRUE         FALSE
+17 25.3152213133  0.000000e+00      FALSE           TRUE         FALSE
+18 33.1339556574  0.000000e+00      FALSE           TRUE         FALSE
+19  0.0003090366  1.000000e+00      FALSE          FALSE         FALSE
+20  0.0308157077  1.128620e-36      FALSE          FALSE          TRUE
+21  0.0307044089  1.594777e-36      FALSE          FALSE          TRUE
+22 -0.0850839752 2.564949e-130      FALSE           TRUE         FALSE
+23  0.0610529843  1.604595e-94      FALSE          FALSE          TRUE
+24  0.0304077316  1.633003e-35      FALSE          FALSE          TRUE
+25  0.0307664798  1.101929e-35      FALSE          FALSE          TRUE
+26  0.0004212360  2.452166e-01      FALSE          FALSE         FALSE
+27  0.2400022575  7.143616e-74      FALSE           TRUE         FALSE
+28  0.2399919645  7.143616e-74      FALSE           TRUE         FALSE
+29 -0.3867469708 3.262395e-158      FALSE          FALSE          TRUE
+30  0.4958294360 8.593405e-185      FALSE           TRUE         FALSE
+31  0.2301353799  7.769416e-71      FALSE           TRUE         FALSE
+32  0.2348205805  2.996329e-73      FALSE           TRUE         FALSE
+33  0.0012937367  1.170591e-01      FALSE          FALSE         FALSE
+34 -0.1316156956  1.101110e-65      FALSE           TRUE         FALSE
+35 -0.1316818926  1.098507e-65      FALSE           TRUE         FALSE
+36  0.2206624109 5.489797e-109      FALSE          FALSE          TRUE
+37 -0.4475480690 2.131687e-243      FALSE           TRUE         FALSE
+38 -0.1215586859  7.829118e-61      FALSE           TRUE         FALSE
+39 -0.1256076843  8.172581e-64      FALSE           TRUE         FALSE
+
+Sensitivity (bump width): smooth_two_bump_sigma2 
+  checkpoint loaded: 500 reps
+Saved: simulation_results/scenario_smooth_two_bump_sigma2_results.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma2_summary.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma2_significance.csv 
+
+smooth_two_bump_sigma2 summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   1.015 0.165     1.015   0.637 0.216
+2              EEN-D1    500        0   0.486 0.122     0.464   0.224 0.161
+3              EEN-D2    500        0   0.385 0.095     0.370   0.172 0.115
+4               EN-D2    500        0   0.374 0.070     0.366   0.240 0.095
+5         Elastic Net    500        0   0.792 0.129     0.786   0.439 0.129
+6         Fused LASSO    500        0   1.018 0.111     1.013   0.853 0.202
+7               LASSO    500        0   0.797 0.132     0.789   0.436 0.128
+8        Smooth-LASSO    500        0   0.476 0.096     0.460   0.315 0.114
+9  Sparse Fused LASSO    500        0   0.712 0.121     0.713   0.315 0.096
+10    Trend Filtering    500        0   0.839 0.132     0.830   1.152 0.329
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      0.602    0.732  0.050    0.003  0.014    0.849  0.030     15.256  10.399
+2      0.183    0.872  0.063    0.302  0.257    0.746  0.167     35.084  10.727
+3      0.143    0.905  0.054    0.361  0.277    0.719  0.192     42.936  10.456
+4      0.227    0.950  0.039    0.692  0.134    0.497  0.118     74.984  11.025
+5      0.420    0.874  0.052    0.566  0.116    0.588  0.088     44.864  12.225
+6      0.832       NA     NA       NA     NA       NA     NA    497.176   9.018
+7      0.419    0.874  0.053    0.561  0.116    0.591  0.088     44.294  12.206
+8      0.298    0.927  0.046    0.622  0.142    0.555  0.113     58.018  11.421
+9      0.304    0.929  0.051    0.714  0.165    0.460  0.144     86.004   9.477
+10     1.124       NA     NA       NA     NA       NA     NA    497.526  11.177
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.010       -0.010            0             NA        0.031
+3            0       0.012       -0.012            0             NA        0.058
+4            0       0.000        0.000            0             NA        0.153
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.066
+9            0       0.000        0.000            0             NA        0.004
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA        20.802  152.377
+2             NA        NA       0.086             0        20.802  152.377
+3             NA        NA       0.076             0        20.802  152.377
+4             NA        NA       0.543             0        20.802  152.377
+5             NA        NA          NA            NA        20.802  152.377
+6             NA        NA          NA            NA        20.802  152.377
+7             NA        NA          NA            NA        20.802  152.377
+8             NA        NA       0.477             0        20.802  152.377
+9          1.067     1.064          NA             0        20.802  152.377
+10            NA        NA          NA            NA        20.802  152.377
+                 Scenario
+1  smooth_two_bump_sigma2
+2  smooth_two_bump_sigma2
+3  smooth_two_bump_sigma2
+4  smooth_two_bump_sigma2
+5  smooth_two_bump_sigma2
+6  smooth_two_bump_sigma2
+7  smooth_two_bump_sigma2
+8  smooth_two_bump_sigma2
+9  smooth_two_bump_sigma2
+10 smooth_two_bump_sigma2
+
+smooth_two_bump_sigma2 significance:
+   Metric                   Comparison n_pairs    Estimate    CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.26234600  1.24180870
+2      L2              EN-D2 vs EEN-D2     500  0.98274743  0.96340119
+3      L2       Smooth-LASSO vs EEN-D2     500  1.24950002  1.22256149
+4      L2     Adaptive LASSO vs EEN-D2     500  2.67343999  2.61322195
+5      L2 Sparse Fused LASSO vs EEN-D2     500  1.87161643  1.82932692
+6      L2              LASSO vs EEN-D2     500  2.09873416  2.05160621
+7      L2        Elastic Net vs EEN-D2     500  2.08693420  2.04036237
+8      L2        Fused LASSO vs EEN-D2     500  2.70306991  2.64655683
+9      L2    Trend Filtering vs EEN-D2     500  2.21199613  2.16026193
+10     PE             EEN-D1 vs EEN-D2     500  1.30100928  1.26630119
+11     PE              EN-D2 vs EEN-D2     500  1.51791383  1.45406708
+12     PE       Smooth-LASSO vs EEN-D2     500  2.01026745  1.92570592
+13     PE     Adaptive LASSO vs EEN-D2     500  4.09159458  3.89944771
+14     PE Sparse Fused LASSO vs EEN-D2     500  2.04392769  1.95492781
+15     PE              LASSO vs EEN-D2     500  2.84019970  2.71927574
+16     PE        Elastic Net vs EEN-D2     500  2.85962281  2.73781431
+17     PE        Fused LASSO vs EEN-D2     500  5.64664408  5.37340734
+18     PE    Trend Filtering vs EEN-D2     500  7.52627563  7.14965174
+19    TPR             EEN-D1 vs EEN-D2     500 -0.03277525 -0.03665211
+20    TPR              EN-D2 vs EEN-D2     500  0.04501184  0.04020119
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.02269452  0.01801078
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.17228887 -0.17770207
+23    TPR Sparse Fused LASSO vs EEN-D2     500  0.02437447  0.01915875
+24    TPR              LASSO vs EEN-D2     500 -0.03091722 -0.03595075
+25    TPR        Elastic Net vs EEN-D2     500 -0.03014197 -0.03517084
+26    FDR             EEN-D1 vs EEN-D2     500 -0.05890813 -0.07058433
+27    FDR              EN-D2 vs EEN-D2     500  0.33176891  0.30697344
+28    FDR       Smooth-LASSO vs EEN-D2     500  0.26165786  0.23700605
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.35797642 -0.38230527
+30    FDR Sparse Fused LASSO vs EEN-D2     500  0.35332704  0.32780097
+31    FDR              LASSO vs EEN-D2     500  0.20011545  0.17639351
+32    FDR        Elastic Net vs EEN-D2     500  0.20494517  0.18120566
+33    MCC             EEN-D1 vs EEN-D2     500  0.02714391  0.01949925
+34    MCC              EN-D2 vs EEN-D2     500 -0.22198839 -0.23998685
+35    MCC       Smooth-LASSO vs EEN-D2     500 -0.16363409 -0.18112265
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.13029036  0.11351301
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -0.25834740 -0.27708754
+38    MCC              LASSO vs EEN-D2     500 -0.12756101 -0.14425396
+39    MCC        Elastic Net vs EEN-D2     500 -0.13103284 -0.14774734
+      CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.28322295 1.815839e-103      FALSE           TRUE         FALSE
+2   1.00248216  8.609797e-02      FALSE          FALSE         FALSE
+3   1.27703214  7.223942e-66      FALSE           TRUE         FALSE
+4   2.73504566 1.241599e-297      FALSE           TRUE         FALSE
+5   1.91488357 1.513668e-209      FALSE           TRUE         FALSE
+6   2.14694469 2.477060e-242      FALSE           TRUE         FALSE
+7   2.13456905 3.733529e-242      FALSE           TRUE         FALSE
+8   2.76078974 3.323098e-315      FALSE           TRUE         FALSE
+9   2.26496928 1.451557e-247      FALSE           TRUE         FALSE
+10  1.33666867  3.052765e-61      FALSE           TRUE         FALSE
+11  1.58456404  3.052765e-61      FALSE           TRUE         FALSE
+12  2.09854225 4.818227e-122      FALSE           TRUE         FALSE
+13  4.29320956 1.357919e-221      FALSE           TRUE         FALSE
+14  2.13697937 1.869239e-120      FALSE           TRUE         FALSE
+15  2.96650105 3.206127e-185      FALSE           TRUE         FALSE
+16  2.98685071 3.291294e-186      FALSE           TRUE         FALSE
+17  5.93377485 3.092070e-255      FALSE           TRUE         FALSE
+18  7.92273903 8.805536e-279      FALSE           TRUE         FALSE
+19 -0.02889838  6.095815e-49      FALSE           TRUE         FALSE
+20  0.04982249  3.084409e-57      FALSE          FALSE          TRUE
+21  0.02737827  1.487927e-19      FALSE          FALSE          TRUE
+22 -0.16687566 2.135349e-237      FALSE           TRUE         FALSE
+23  0.02959018  1.129855e-18      FALSE          FALSE          TRUE
+24 -0.02588368  5.338299e-29      FALSE           TRUE         FALSE
+25 -0.02511310  6.110176e-28      FALSE           TRUE         FALSE
+26 -0.04723193  2.914582e-21      FALSE          FALSE          TRUE
+27  0.35656437  1.542816e-95      FALSE           TRUE         FALSE
+28  0.28630967  2.555361e-69      FALSE           TRUE         FALSE
+29 -0.33364757 7.735962e-108      FALSE          FALSE          TRUE
+30  0.37885312 8.567129e-100      FALSE           TRUE         FALSE
+31  0.22383739  3.577123e-49      FALSE           TRUE         FALSE
+32  0.22868467  8.291981e-51      FALSE           TRUE         FALSE
+33  0.03478857  9.683841e-12      FALSE          FALSE          TRUE
+34 -0.20398993  1.510051e-85      FALSE           TRUE         FALSE
+35 -0.14614553  2.574104e-57      FALSE           TRUE         FALSE
+36  0.14706770  6.120572e-43      FALSE          FALSE          TRUE
+37 -0.23960725  3.346424e-99      FALSE           TRUE         FALSE
+38 -0.11086806  5.189504e-42      FALSE           TRUE         FALSE
+39 -0.11431834  1.795970e-43      FALSE           TRUE         FALSE
+
+Sensitivity (bump width): smooth_two_bump_sigma3 
+  checkpoint loaded: 180 reps
+  chunk 1 / 16 : reps 181 - 200 
+  chunk 2 / 16 : reps 201 - 220 
+  chunk 3 / 16 : reps 221 - 240 
+  chunk 4 / 16 : reps 241 - 260 
+  chunk 5 / 16 : reps 261 - 280 
+  chunk 6 / 16 : reps 281 - 300 
+  chunk 7 / 16 : reps 301 - 320 
+  chunk 8 / 16 : reps 321 - 340 
+  chunk 9 / 16 : reps 341 - 360 
+  chunk 10 / 16 : reps 361 - 380 
+  chunk 11 / 16 : reps 381 - 400 
+  chunk 12 / 16 : reps 401 - 420 
+  chunk 13 / 16 : reps 421 - 440 
+  chunk 14 / 16 : reps 441 - 460 
+  chunk 15 / 16 : reps 461 - 480 
+  chunk 16 / 16 : reps 481 - 500 
+Saved: simulation_results/scenario_smooth_two_bump_sigma3_results.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma3_summary.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma3_significance.csv 
+
+smooth_two_bump_sigma3 summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   1.461 0.252     1.447   1.644 0.560
+2              EEN-D1    500        0   0.530 0.110     0.517   0.339 0.193
+3              EEN-D2    500        0   0.349 0.088     0.333   0.210 0.120
+4               EN-D2    500        0   0.311 0.053     0.303   0.241 0.085
+5         Elastic Net    500        0   0.968 0.145     0.963   0.619 0.182
+6         Fused LASSO    500        0   0.937 0.121     0.931   0.787 0.197
+7               LASSO    500        0   0.976 0.147     0.971   0.616 0.181
+8        Smooth-LASSO    500        0   0.502 0.070     0.498   0.379 0.128
+9  Sparse Fused LASSO    500        0   0.746 0.096     0.741   0.368 0.108
+10    Trend Filtering    500        0   0.667 0.080     0.651   0.908 0.242
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      1.559    0.719  0.040    0.002  0.009    0.839  0.024     21.980  12.115
+2      0.300    0.905  0.051    0.386  0.230    0.704  0.164     57.650  11.408
+3      0.177    0.958  0.037    0.553  0.230    0.592  0.192     92.072  10.684
+4      0.226    0.993  0.014    0.731  0.096    0.458  0.101    125.130  10.705
+5      0.592    0.891  0.036    0.485  0.078    0.649  0.058     53.936  13.182
+6      0.755       NA     NA       NA     NA       NA     NA    496.250   9.497
+7      0.590    0.890  0.036    0.481  0.079    0.652  0.059     53.464  13.189
+8      0.361    0.961  0.034    0.645  0.113    0.536  0.101     91.416  12.574
+9      0.355    0.944  0.035    0.643  0.145    0.527  0.128     93.722   9.798
+10     0.869       NA     NA       NA     NA       NA     NA    497.200  11.217
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.016       -0.016            0             NA        0.032
+3            0       0.018       -0.018            0             NA        0.048
+4            0       0.000        0.000            0             NA        0.132
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.066
+9            0       0.000        0.000            0             NA        0.006
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA         30.52  285.747
+2             NA        NA       0.127             0         30.52  285.747
+3             NA        NA       0.112             0         30.52  285.747
+4             NA        NA       0.546             0         30.52  285.747
+5             NA        NA          NA            NA         30.52  285.747
+6             NA        NA          NA            NA         30.52  285.747
+7             NA        NA          NA            NA         30.52  285.747
+8             NA        NA       0.545             0         30.52  285.747
+9          1.018     1.032          NA             0         30.52  285.747
+10            NA        NA          NA            NA         30.52  285.747
+                 Scenario
+1  smooth_two_bump_sigma3
+2  smooth_two_bump_sigma3
+3  smooth_two_bump_sigma3
+4  smooth_two_bump_sigma3
+5  smooth_two_bump_sigma3
+6  smooth_two_bump_sigma3
+7  smooth_two_bump_sigma3
+8  smooth_two_bump_sigma3
+9  smooth_two_bump_sigma3
+10 smooth_two_bump_sigma3
+
+smooth_two_bump_sigma3 significance:
+   Metric                   Comparison n_pairs     Estimate      CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.529464932  1.5043556691
+2      L2              EN-D2 vs EEN-D2     500  0.903987226  0.8867061758
+3      L2       Smooth-LASSO vs EEN-D2     500  1.465924114  1.4358446247
+4      L2     Adaptive LASSO vs EEN-D2     500  4.244707909  4.1384071509
+5      L2 Sparse Fused LASSO vs EEN-D2     500  2.180427194  2.1341943457
+6      L2              LASSO vs EEN-D2     500  2.843318479  2.7781626067
+7      L2        Elastic Net vs EEN-D2     500  2.820505238  2.7562954124
+8      L2        Fused LASSO vs EEN-D2     500  2.738894844  2.6791571127
+9      L2    Trend Filtering vs EEN-D2     500  1.951422314  1.9090706137
+10     PE             EEN-D1 vs EEN-D2     500  1.644646272  1.6009298617
+11     PE              EN-D2 vs EEN-D2     500  1.231936685  1.1849056556
+12     PE       Smooth-LASSO vs EEN-D2     500  1.947709944  1.8699402118
+13     PE     Adaptive LASSO vs EEN-D2     500  8.436274428  8.0441217303
+14     PE Sparse Fused LASSO vs EEN-D2     500  1.917027877  1.8416333692
+15     PE              LASSO vs EEN-D2     500  3.212705829  3.0817811872
+16     PE        Elastic Net vs EEN-D2     500  3.228023364  3.0967321856
+17     PE        Fused LASSO vs EEN-D2     500  4.147831732  3.9645955799
+18     PE    Trend Filtering vs EEN-D2     500  4.769194825  4.5500450154
+19    TPR             EEN-D1 vs EEN-D2     500 -0.052418952 -0.0559651664
+20    TPR              EN-D2 vs EEN-D2     500  0.035430376  0.0322338922
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.003362903 -0.0003003064
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.238915726 -0.2434237239
+23    TPR Sparse Fused LASSO vs EEN-D2     500 -0.014007124 -0.0179725821
+24    TPR              LASSO vs EEN-D2     500 -0.067804032 -0.0718703286
+25    TPR        Elastic Net vs EEN-D2     500 -0.066885349 -0.0709544582
+26    FDR             EEN-D1 vs EEN-D2     500 -0.166644692 -0.1796707774
+27    FDR              EN-D2 vs EEN-D2     500  0.178026575  0.1592064862
+28    FDR       Smooth-LASSO vs EEN-D2     500  0.091943796  0.0723175733
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.550880011 -0.5710850196
+30    FDR Sparse Fused LASSO vs EEN-D2     500  0.090283478  0.0686963095
+31    FDR              LASSO vs EEN-D2     500 -0.072036245 -0.0914795182
+32    FDR        Elastic Net vs EEN-D2     500 -0.068089834 -0.0875635803
+33    MCC             EEN-D1 vs EEN-D2     500  0.111548034  0.1018978904
+34    MCC              EN-D2 vs EEN-D2     500 -0.134759145 -0.1507739056
+35    MCC       Smooth-LASSO vs EEN-D2     500 -0.056240744 -0.0729180911
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.246772157  0.2299423245
+37    MCC Sparse Fused LASSO vs EEN-D2     500 -0.065790116 -0.0838869336
+38    MCC              LASSO vs EEN-D2     500  0.059429633  0.0431213992
+39    MCC        Elastic Net vs EEN-D2     500  0.056938121  0.0405956929
+       CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.554993295 1.497094e-197      FALSE           TRUE         FALSE
+2   0.921605067  1.356635e-22      FALSE          FALSE          TRUE
+3   1.496633739 1.383502e-141      FALSE           TRUE         FALSE
+4   4.353739151  0.000000e+00      FALSE           TRUE         FALSE
+5   2.227661580 1.452570e-263      FALSE           TRUE         FALSE
+6   2.910002444 1.673900e-306      FALSE           TRUE         FALSE
+7   2.886210877 2.395071e-306      FALSE           TRUE         FALSE
+8   2.799964561 3.376800e-309      FALSE           TRUE         FALSE
+9   1.994713564 2.674553e-229      FALSE           TRUE         FALSE
+10  1.689556441 1.910896e-141      FALSE           TRUE         FALSE
+11  1.280834460  1.519999e-23      FALSE           TRUE         FALSE
+12  2.028714074 3.569229e-123      FALSE           TRUE         FALSE
+13  8.847544657 3.784043e-305      FALSE           TRUE         FALSE
+14  1.995508955 4.356418e-122      FALSE           TRUE         FALSE
+15  3.349192599 1.229609e-213      FALSE           TRUE         FALSE
+16  3.364880854 1.091236e-214      FALSE           TRUE         FALSE
+17  4.339536715 2.524549e-235      FALSE           TRUE         FALSE
+18  4.998899835 1.510891e-245      FALSE           TRUE         FALSE
+19 -0.048872737 1.051447e-108      FALSE           TRUE         FALSE
+20  0.038626860  6.288295e-74      FALSE          FALSE          TRUE
+21  0.007026113  7.188718e-02      FALSE          FALSE         FALSE
+22 -0.234407728  0.000000e+00      FALSE           TRUE         FALSE
+23 -0.010041665  2.447592e-11      FALSE           TRUE         FALSE
+24 -0.063737736 1.133133e-125      FALSE           TRUE         FALSE
+25 -0.062816241 1.223965e-123      FALSE           TRUE         FALSE
+26 -0.153618607  6.539250e-90      FALSE          FALSE          TRUE
+27  0.196846664  2.791555e-58      FALSE           TRUE         FALSE
+28  0.111570019  3.777926e-18      FALSE           TRUE         FALSE
+29 -0.530675003 3.266774e-208      FALSE          FALSE          TRUE
+30  0.111870646  5.425414e-15      FALSE           TRUE         FALSE
+31 -0.052592972  2.627961e-12      FALSE          FALSE          TRUE
+32 -0.048616088  1.923312e-11      FALSE          FALSE          TRUE
+33  0.121198177  3.660849e-78      FALSE          FALSE          TRUE
+34 -0.118744383  1.397807e-48      FALSE           TRUE         FALSE
+35 -0.039563398  8.977555e-11      FALSE           TRUE         FALSE
+36  0.263601989 2.303010e-107      FALSE          FALSE          TRUE
+37 -0.047693298  1.164108e-11      FALSE           TRUE         FALSE
+38  0.075737866  1.164108e-11      FALSE          FALSE          TRUE
+39  0.073280549  4.496575e-11      FALSE          FALSE          TRUE
+
+Sensitivity (bump width): smooth_two_bump_sigma5 
+  checkpoint loaded: 100 reps
+  chunk 1 / 20 : reps 101 - 120 
+  chunk 2 / 20 : reps 121 - 140 
+  chunk 3 / 20 : reps 141 - 160 
+  chunk 4 / 20 : reps 161 - 180 
+  chunk 5 / 20 : reps 181 - 200 
+  chunk 6 / 20 : reps 201 - 220 
+  chunk 7 / 20 : reps 221 - 240 
+  chunk 8 / 20 : reps 241 - 260 
+  chunk 9 / 20 : reps 261 - 280 
+  chunk 10 / 20 : reps 281 - 300 
+  chunk 11 / 20 : reps 301 - 320 
+  chunk 12 / 20 : reps 321 - 340 
+  chunk 13 / 20 : reps 341 - 360 
+  chunk 14 / 20 : reps 361 - 380 
+  chunk 15 / 20 : reps 381 - 400 
+  chunk 16 / 20 : reps 401 - 420 
+  chunk 17 / 20 : reps 421 - 440 
+  chunk 18 / 20 : reps 441 - 460 
+  chunk 19 / 20 : reps 461 - 480 
+  chunk 20 / 20 : reps 481 - 500 
+Saved: simulation_results/scenario_smooth_two_bump_sigma5_results.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma5_summary.csv 
+Saved: simulation_results/scenario_smooth_two_bump_sigma5_significance.csv 
+
+smooth_two_bump_sigma5 summary:
+               Method n_reps n_failed L2_mean L2_sd L2_median PE_mean PE_sd
+1      Adaptive LASSO    500        0   2.728 0.431     2.721   5.686 1.877
+2              EEN-D1    500        0   0.486 0.109     0.464   0.461 0.243
+3              EEN-D2    500        0   0.343 0.113     0.319   0.327 0.285
+4               EN-D2    500        0   0.280 0.045     0.277   0.269 0.097
+5         Elastic Net    500        0   1.421 0.201     1.418   1.361 0.406
+6         Fused LASSO    500        0   0.917 0.090     0.914   0.780 0.187
+7               LASSO    500        0   1.464 0.212     1.457   1.353 0.401
+8        Smooth-LASSO    500        0   0.402 0.081     0.387   0.418 0.144
+9  Sparse Fused LASSO    500        0   0.821 0.083     0.820   0.513 0.147
+10    Trend Filtering    500        0   0.537 0.065     0.533   0.723 0.182
+   PE_median TPR_mean TPR_sd FDR_mean FDR_sd MCC_mean MCC_sd n_selected tv_mean
+1      5.439    0.684  0.033    0.003  0.011    0.811  0.022     35.180  23.212
+2      0.417    0.951  0.033    0.609  0.162    0.525  0.148    148.048  12.424
+3      0.270    0.983  0.020    0.736  0.123    0.391  0.146    226.260  10.943
+4      0.255    0.999  0.005    0.755  0.065    0.388  0.087    222.490  10.629
+5      1.299    0.887  0.029    0.299  0.067    0.761  0.048     65.468  16.980
+6      0.762       NA     NA       NA     NA       NA     NA    496.374   9.727
+7      1.293    0.885  0.029    0.293  0.066    0.763  0.047     64.742  17.326
+8      0.394    0.990  0.015    0.672  0.077    0.491  0.082    162.742  11.944
+9      0.491    0.961  0.026    0.577  0.133    0.570  0.115    127.400  10.213
+10     0.697       NA     NA       NA     NA       NA     NA    497.096  11.264
+   empty_model at_boundary l1_edge_mean l2_edge_mean path_truncated nonconv_frac
+1            0          NA           NA           NA             NA           NA
+2            0       0.050       -0.050            0             NA        0.033
+3            0       0.118       -0.118            0             NA        0.036
+4            0       0.000        0.000            0             NA        0.116
+5            0          NA           NA           NA             NA           NA
+6           NA       0.000           NA           NA              0           NA
+7            0          NA           NA           NA             NA           NA
+8            0       0.000        0.000            0             NA        0.067
+9            0       0.000        0.000            0             NA        0.007
+10          NA       0.000           NA           NA              0           NA
+   n_rho_changes final_rho interp_frac final_nonconv n_active_mean snr_mean
+1             NA        NA          NA            NA        51.264  562.377
+2             NA        NA       0.227             0        51.264  562.377
+3             NA        NA       0.202             0        51.264  562.377
+4             NA        NA       0.619             0        51.264  562.377
+5             NA        NA          NA            NA        51.264  562.377
+6             NA        NA          NA            NA        51.264  562.377
+7             NA        NA          NA            NA        51.264  562.377
+8             NA        NA       0.546             0        51.264  562.377
+9          0.999     1.005          NA             0        51.264  562.377
+10            NA        NA          NA            NA        51.264  562.377
+                 Scenario
+1  smooth_two_bump_sigma5
+2  smooth_two_bump_sigma5
+3  smooth_two_bump_sigma5
+4  smooth_two_bump_sigma5
+5  smooth_two_bump_sigma5
+6  smooth_two_bump_sigma5
+7  smooth_two_bump_sigma5
+8  smooth_two_bump_sigma5
+9  smooth_two_bump_sigma5
+10 smooth_two_bump_sigma5
+
+smooth_two_bump_sigma5 significance:
+   Metric                   Comparison n_pairs     Estimate     CI_lower
+1      L2             EEN-D1 vs EEN-D2     500  1.446055097  1.421088133
+2      L2              EN-D2 vs EEN-D2     500  0.840112526  0.820396610
+3      L2       Smooth-LASSO vs EEN-D2     500  1.201374470  1.171752700
+4      L2     Adaptive LASSO vs EEN-D2     500  8.189393761  7.976962295
+5      L2 Sparse Fused LASSO vs EEN-D2     500  2.483318422  2.423403783
+6      L2              LASSO vs EEN-D2     500  4.402809156  4.290248733
+7      L2        Elastic Net vs EEN-D2     500  4.277725731  4.169639819
+8      L2        Fused LASSO vs EEN-D2     500  2.774116857  2.705434341
+9      L2    Trend Filtering vs EEN-D2     500  1.621570185  1.580399865
+10     PE             EEN-D1 vs EEN-D2     500  1.497584341  1.452763974
+11     PE              EN-D2 vs EEN-D2     500  0.906311529  0.867604383
+12     PE       Smooth-LASSO vs EEN-D2     500  1.416227253  1.355062756
+13     PE     Adaptive LASSO vs EEN-D2     500 19.347196855 18.403715292
+14     PE Sparse Fused LASSO vs EEN-D2     500  1.773074290  1.696866525
+15     PE              LASSO vs EEN-D2     500  4.661398425  4.452319100
+16     PE        Elastic Net vs EEN-D2     500  4.685702271  4.476318128
+17     PE        Fused LASSO vs EEN-D2     500  2.723335815  2.601991468
+18     PE    Trend Filtering vs EEN-D2     500  2.521177298  2.400789349
+19    TPR             EEN-D1 vs EEN-D2     500 -0.032119065 -0.034646526
+20    TPR              EN-D2 vs EEN-D2     500  0.015697587  0.013950233
+21    TPR       Smooth-LASSO vs EEN-D2     500  0.006602624  0.004692410
+22    TPR     Adaptive LASSO vs EEN-D2     500 -0.298983560 -0.302305028
+23    TPR Sparse Fused LASSO vs EEN-D2     500 -0.021881659 -0.024485584
+24    TPR              LASSO vs EEN-D2     500 -0.097673424 -0.100535273
+25    TPR        Elastic Net vs EEN-D2     500 -0.095607602 -0.098419522
+26    FDR             EEN-D1 vs EEN-D2     500 -0.127463390 -0.136829015
+27    FDR              EN-D2 vs EEN-D2     500  0.019165480  0.008190191
+28    FDR       Smooth-LASSO vs EEN-D2     500 -0.064439542 -0.075703199
+29    FDR     Adaptive LASSO vs EEN-D2     500 -0.732884804 -0.743597684
+30    FDR Sparse Fused LASSO vs EEN-D2     500 -0.159040213 -0.174337688
+31    FDR              LASSO vs EEN-D2     500 -0.442669142 -0.454030802
+32    FDR        Elastic Net vs EEN-D2     500 -0.436808329 -0.448303969
+33    MCC             EEN-D1 vs EEN-D2     500  0.134362214  0.125753680
+34    MCC              EN-D2 vs EEN-D2     500 -0.002830590 -0.016055157
+35    MCC       Smooth-LASSO vs EEN-D2     500  0.099894412  0.086824695
+36    MCC     Adaptive LASSO vs EEN-D2     500  0.420024877  0.407274937
+37    MCC Sparse Fused LASSO vs EEN-D2     500  0.179218114  0.163567213
+38    MCC              LASSO vs EEN-D2     500  0.372604546  0.359805780
+39    MCC        Elastic Net vs EEN-D2     500  0.369766422  0.356885530
+       CI_upper      P_t_holm Degenerate EEN_better_sig EEN_worse_sig
+1   1.471460703 9.339721e-164      FALSE           TRUE         FALSE
+2   0.860302259  1.957486e-39      FALSE          FALSE          TRUE
+3   1.231745074  1.957486e-39      FALSE           TRUE         FALSE
+4   8.407482409  0.000000e+00      FALSE           TRUE         FALSE
+5   2.544714352 3.002072e-268      FALSE           TRUE         FALSE
+6   4.518322754  0.000000e+00      FALSE           TRUE         FALSE
+7   4.388613459  0.000000e+00      FALSE           TRUE         FALSE
+8   2.844543008 6.892282e-286      FALSE           TRUE         FALSE
+9   1.663813015 2.310246e-144      FALSE           TRUE         FALSE
+10  1.543787496  8.552431e-95      FALSE           TRUE         FALSE
+11  0.946745548  1.168853e-05      FALSE          FALSE          TRUE
+12  1.480152578  3.708389e-44      FALSE           TRUE         FALSE
+13 20.339046774  0.000000e+00      FALSE           TRUE         FALSE
+14  1.852704613  1.623145e-92      FALSE           TRUE         FALSE
+15  4.880296040 1.505007e-247      FALSE           TRUE         FALSE
+16  4.904880562 6.823783e-249      FALSE           TRUE         FALSE
+17  2.850339078 6.866169e-170      FALSE           TRUE         FALSE
+18  2.647602120 5.217299e-145      FALSE           TRUE         FALSE
+19 -0.029591603  2.796557e-89      FALSE           TRUE         FALSE
+20  0.017444940  4.713149e-54      FALSE          FALSE          TRUE
+21  0.008512838  3.174472e-11      FALSE          FALSE          TRUE
+22 -0.295662092  0.000000e+00      FALSE           TRUE         FALSE
+23 -0.019277734  7.100312e-49      FALSE           TRUE         FALSE
+24 -0.094811575 5.449747e-251      FALSE           TRUE         FALSE
+25 -0.092795682 2.476335e-250      FALSE           TRUE         FALSE
+26 -0.118097765  8.571942e-98      FALSE          FALSE          TRUE
+27  0.030140768  6.515273e-04      FALSE           TRUE         FALSE
+28 -0.053175884  5.523102e-26      FALSE          FALSE          TRUE
+29 -0.722171924  0.000000e+00      FALSE          FALSE          TRUE
+30 -0.143742738  2.264877e-67      FALSE          FALSE          TRUE
+31 -0.431307483 3.828411e-277      FALSE          FALSE          TRUE
+32 -0.425312689 3.145401e-272      FALSE          FALSE          TRUE
+33  0.142970748 2.873058e-116      FALSE          FALSE          TRUE
+34  0.010393978  6.742785e-01      FALSE          FALSE         FALSE
+35  0.112964129  5.024116e-42      FALSE          FALSE          TRUE
+36  0.432774817 4.790151e-244      FALSE          FALSE          TRUE
+37  0.194869015  1.976838e-77      FALSE          FALSE          TRUE
+38  0.385403312 1.667339e-220      FALSE          FALSE          TRUE
+39  0.382647314 6.013775e-218      FALSE          FALSE          TRUE
+Saved: simulation_results/all_scenarios_summary.csv 
+Saved: simulation_results/all_scenarios_significance.csv 
+
+Simulation complete. code_version = 218255-94308a 
+There were 50 or more warnings (use warnings() to see the first 50)
+> warnings()
+Warning messages:
+1: In .resolve_control(control = control, nvars = nvars,  ... :
+  Passing 'thresh' to glmnet() is deprecated. Use control = list(thresh = ...) instead.
+2: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+3: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+4: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+5: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+6: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+7: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+8: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+9: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+10: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+11: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+12: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+13: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+14: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+15: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+16: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+17: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+18: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+19: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+20: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+21: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+22: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+23: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+24: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+25: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+26: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+27: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+28: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+29: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+30: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+31: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+32: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+33: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+34: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+35: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+36: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+37: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+38: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+39: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+40: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+41: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+42: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+43: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+44: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+45: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+46: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+47: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+48: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+49: In genlasso::genlasso(y[tr], X = X[tr, , drop = FALSE],  ... :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.
+50: In genlasso::genlasso(y, X = X, D = D_dense, maxsteps = maxsteps) :
+  Adding a small ridge penalty (multiplier 0.0001), because X has more columns than rows.

@@ -14,9 +14,9 @@ Code and outputs for:
 EEN-D2 (EEN for enhanced elastic net) minimises
 
 $$
-\frac{1}{2n}\|y - X\beta\|^2
-+ \lambda_1 \sum_{j} w_j |\beta_j|
-+ \frac{\lambda_2}{2}\beta^T D_2^T D_2\beta,
+\frac{1}{2n}\lVert y - X\beta \rVert^2
++ \lambda_1 \sum_{j=1}^{p} w_j \lvert \beta_j \rvert
++ \frac{\lambda_2}{2}\beta^{T}D_2^{T}D_2\beta
 $$
 
 with adaptive weights $w_j$ from a ridge pilot tuned by leave-one-out CV and $D_2$ the second-difference operator. It is fitted by coordinate descent that keeps the off-diagonal penalty terms and stops only when the Karush-Kuhn-Tucker (KKT) optimality conditions hold to a set tolerance.
